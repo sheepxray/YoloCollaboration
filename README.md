@@ -15,7 +15,7 @@
   - 管理员可预览、恢复或永久删除回收池照片，也可一次清空回收池。
   - 「清除资源池」只清理尚未领取的照片；「全部放回资源池」会清空全部现有标注框，管理台会明确二次确认。
 - **类别与统计**：管理员可配置类别列表和顺序；按类别统计有效标注的图片数、框数及占比。一张图可同时计入多个已存在的类别。
-- **导出**：导出所有有效已标定图片的 YOLO 标签与原图 ZIP；软删除、未标定和空框不计入有效导出。
+- **数据集打包与 Release 发布**：在标注服务器后台生成只包含有效已标定图片的快照包，经 frp 文件上传链路发送到独立的发布主机；发布主机校验 ZIP 与清单后，由本机 GitHub CLI 创建 GitHub Release。软删除、未标定和空框不计入数据集。
 - **大列表体验**：管理台「全部照片」由服务端分页和状态筛选，默认每页 50 条，可切换每页数量；统计数字不受当前页影响。
 - **大批量上传**：浏览器按文件数和字节数自动分批上传，后台逐张校验图片内容与大小。
 - **服务监控**：可选的站内监控页和 Cloudflare Workers + D1 独立可用性监控。
@@ -38,6 +38,8 @@ YoloCollaboration/
 ├─ collab_service.py            Cloudflare 受限入口适配
 ├─ relocatable_*.py             可迁移部署适配与进程入口
 ├─ service_wsgi_entry.py        Windows 打包服务适配参考（可选）
+├─ release_pipeline.py          打包队列、磁盘快照、发布主机传输与任务状态
+├─ release_receiver.py          frp 发布主机上的校验与 GitHub CLI 发布接收器
 ├─ cloudflare_monitor/          Worker + D1 + 静态监控页 + 上报探针/中继
 └─ aliyun_tunnel/               Windows 计划任务与反向 SSH 隧道示例
 ```
@@ -83,6 +85,12 @@ python run_local.py
 | `YOLO_MAX_UPLOAD_MB` | `200` | 每批请求体上限（MiB） |
 | `YOLO_PUBLIC_UPLOAD_MB` | `100` | `collab_service.py` 的 Cloudflare 受限入口每批上限 |
 | `YOLO_MAX_UPLOAD_FILES` | `1000` | 每批文件数上限；浏览器端会自动分批 |
+| `YOLO_RELEASE_CONFIG` | `<数据目录>/release_config.json` | 发布开关、目标仓库与 frp 发布主机配置 |
+| `YOLO_RELEASE_REPO` | `sheepxray/YoloCollaboration` | 默认 GitHub 发布仓库，可由发布配置覆盖 |
+| `YOLO_RELEASE_HOST` / `YOLO_RELEASE_PORT` | `frp-six.com` / `51376` | 打包文件上传链路的 SSH 入口 |
+| `YOLO_RELEASE_USER` / `YOLO_RELEASE_REMOTE_ROOT` | `shwx52` / `C:/ProgramData/YoloRelease` | 发布主机账号与接收目录 |
+| `YOLO_RELEASE_IDENTITY` / `YOLO_RELEASE_KNOWN_HOSTS` | 未配置 | 只用于发布主机的 SSH 私钥与固定主机指纹文件 |
+| `YOLO_RELEASE_SCP` | Windows OpenSSH `scp.exe` | 上传可执行文件；其他系统可改为 PATH 中的 `scp` |
 
 如果使用已有的 `/collaboration/` 子路径反向代理，可参考 `collab_service.py` 的受限入口适配，或使用兼容该前缀的服务器入口；根路径本地运行不需要额外前缀或代理。
 
@@ -92,7 +100,7 @@ python run_local.py
 2. 标注员登录 →「标注工作台」→ 选择领取数量 → 领取图片 → 画框并保存。
 3. 对误领、质量不佳或需要重做的图片，标注员可将其移入回收池，避免继续出现在私人列表和导出中。
 4. 管理员在「回收池」查看原图、标注框、原领取者和回收操作人，再决定恢复或永久删除。
-5. 管理员可导出全部有效已标定结果。软删除的照片在恢复前不占用有效导出；永久删除后不再计入总数。
+5. 管理员点击「打包并发布 Release」，后台生成有效已标定数据的快照并通过 frp 上传，发布主机校验后自动上传到 GitHub Release。软删除、未标定和回收池照片均不在快照内。
 6. 管理员可配置监控账号提供的只读探针令牌后查看「服务监控」，或仅使用独立的 Cloudflare 状态页。
 
 ## 测试与质量检查
@@ -124,6 +132,7 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 | `test_admin_pagination.py` | 服务端分页、状态筛选、旧版本冲突与管理台列表数据量 |
 | `test_class_stats.py` | 按类别统计有效已标定图片、框数、占比及回收/重置后的更新 |
 | `test_monitor.py` | 监控凭据哈希、窗口可用性、时间范围聚合、命令执行与异常边界 |
+| `test_release_pipeline.py` | 快照内容、任务并发、传输/校验、发布机接收、重试与失败恢复 |
 
 浏览器端还使用 Playwright 在隔离副本中做过实际交互验证，覆盖工作台框选/保存、回收与恢复、永久清理、管理分页、批量上传、按类别统计展示及窄屏布局；这些依赖浏览器的验收脚本不属于本仓库的离线单元回归入口。
 
@@ -133,13 +142,14 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 - SQLite 使用外键并处理事务；不要在服务运行时直接替换数据库文件。
 - 上传图片在浏览器和服务端均验证；但标注工具用于可信团队，不应将接口描述为面向恶意公网用户的通用图床。
 - 默认只监听回环地址。若需要互联网访问，推荐前置可信的 HTTPS 反向代理，设置合理的上传体上限/超时，并保护管理账号与监控接口。
+- 数据集快照包含标注原图和标签，可能含业务敏感内容；打包目标仓库及其可见性需按数据管理要求设置。生产 SSH 私钥与 GitHub CLI 登录态只存放在各自主机，不进入源码仓库。
 - 仓库不包含许可证文件；如需分发给第三方或商业使用，请先由仓库所有者明确授权条款。
 
 ## 可选组件
 
 ### Cloudflare 独立可用性监控
 
-`cloudflare_monitor/` 可独立部署到 Cloudflare Workers，使用 D1 保存分钟级观测并汇总 1 小时、6 小时、24 小时、7 天、30 天可用性。外部探针通过独立 `ycp_` Bearer token 上报，Worker 只保存 SHA-256 哈希；静态资源与 API 同时兼容根路径和 `/yolo-status/` 子路径。
+`cloudflare_monitor/` 可独立部署到 Cloudflare Workers，使用 D1 保存分钟级观测并汇总 1 小时、6 小时、24 小时、7 天、30 天可用性。外部探针通过独立 `yhp_` Bearer token 上报，Worker 只保存 SHA-256 哈希；静态资源与 API 同时兼容根路径和 `/yolo-status/` 子路径。
 
 部署和探针说明见 [cloudflare_monitor/README.md](cloudflare_monitor/README.md)。需要 `wrangler` 和 `node_modules` 作为本地开发依赖，但本仓库不提交这些依赖目录、`.dev.vars`、`.wrangler/` 或任何生产探针令牌。
 
@@ -153,6 +163,31 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 4. 专用低权限 SSH 账号、强制命令/端口限制、独立密钥与每 5 秒重连脚本。
 
 部署与回滚说明见 [aliyun_tunnel/README.md](aliyun_tunnel/README.md)。这不是通用免配置隧道一键包，使用前要准备自己的域名、TLS 证书、防火墙、SSH 账号和访问控制。
+
+### 打包文件上传与 GitHub Release
+
+发布链路把“标注”和“发布凭据”分开：
+
+1. 标注服务器在磁盘生成已标定数据的 ZIP 与 SHA-256 清单；浏览器只提交任务、轮询进度，不在浏览器内存中同步打包。
+2. 标注服务器通过专用 SSH 密钥把 ZIP 和清单上传到 frp 发布主机的接收目录。这里的 frp 主机与 SSH 入口是**文件上传链路**，GitHub Release 的实际创建与资产上传也在该发布主机执行。
+3. 发布主机的 `release_receiver.py` 校验清单、ZIP 完整性与内容后，使用该主机自己的 `gh` 登录态和 `config.json` 中的目标仓库调用 GitHub CLI；发布成功后把结果写回状态，标注站轮询到结果并显示 Release 链接。
+
+标注服务器的 `release_config.json` 示例（实际私钥、指纹与 GitHub 凭据不要提交）：
+
+```json
+{
+  "enabled": true,
+  "repository": "your-account/your-dataset-releases",
+  "frp_host": "your-frp-host",
+  "frp_port": 51376,
+  "frp_user": "release-user",
+  "remote_root": "C:/ProgramData/YoloRelease",
+  "identity_file": "C:/path/to/dedicated_release_key",
+  "known_hosts_file": "C:/path/to/pinned_known_hosts"
+}
+```
+
+发布主机的接收器以独立进程运行，例如 `python release_receiver.py --root C:/ProgramData/YoloRelease --loop --interval 2`；其 `config.json` 包含 `repository`、`gh_path`、重试次数与超时。接收目录为 `incoming/`、`ready/`、`status/`、`published/`、`processed/`、`rejected/` 和 `logs/`。接收器支持 `once`、`status <job_id>`、`check` 子命令。两端建议均以专用低权限账号和受 ACL 保护的目录运行；不要复用登录密码。
 
 ## 技术说明与边界
 

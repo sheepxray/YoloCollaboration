@@ -15,7 +15,6 @@ import sqlite3
 import threading
 import time
 import uuid
-import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -28,13 +27,14 @@ from flask import (
     jsonify,
     render_template,
     request,
-    send_file,
     send_from_directory,
     session,
 )
 from PIL import Image
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import check_password_hash, generate_password_hash
+
+from release_pipeline import ReleaseManager, public_release_config, read_json
 
 BASE_DIR = Path(__file__).resolve().parent
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -368,6 +368,7 @@ def create_app(
     data_dir: str | Path | None = None,
     admin_password: str | None = None,
     secret_key: str | None = None,
+    release_config: dict | None = None,
 ) -> Flask:
     app = Flask(__name__, static_folder=str(BASE_DIR / "static"), template_folder=str(BASE_DIR / "templates"))
     data = Path(data_dir) if data_dir is not None else Path(os.environ.get("YOLO_DATA_DIR", str(BASE_DIR / "data")))
@@ -394,6 +395,27 @@ def create_app(
         SESSION_COOKIE_SECURE=os.environ.get("YOLO_COOKIE_SECURE", "0") == "1",
         PERMANENT_SESSION_LIFETIME=timedelta(days=14),
     )
+    release = {
+        "enabled": False,
+        "repository": os.environ.get("YOLO_RELEASE_REPO", "sheepxray/YoloCollaboration"),
+        "frp_host": os.environ.get("YOLO_RELEASE_HOST", "frp-six.com"),
+        "frp_port": int(os.environ.get("YOLO_RELEASE_PORT", "51376")),
+        "frp_user": os.environ.get("YOLO_RELEASE_USER", "shwx52"),
+        "remote_root": os.environ.get("YOLO_RELEASE_REMOTE_ROOT", "C:/ProgramData/YoloRelease"),
+        "identity_file": os.environ.get("YOLO_RELEASE_IDENTITY", ""),
+        "known_hosts_file": os.environ.get("YOLO_RELEASE_KNOWN_HOSTS", ""),
+        "scp_path": os.environ.get("YOLO_RELEASE_SCP", r"C:\Windows\System32\OpenSSH\scp.exe"),
+        "transfer_retries": 3,
+        "remote_poll_seconds": 5,
+        "remote_timeout_seconds": 6 * 3600,
+    }
+    saved_release = read_json(Path(os.environ.get("YOLO_RELEASE_CONFIG", str(data / "release_config.json")))) or {}
+    if isinstance(saved_release, dict):
+        release.update({key: value for key, value in saved_release.items() if key in release})
+    if release_config is not None:
+        release.update(release_config)
+    release.update(root=str(data / "releases"), uploads_dir=str(data / "uploads"), db_path=str(data / "yolo.db"))
+    app.config["RELEASE_CONFIG"] = release
     key = secret_key or os.environ.get("YOLO_SECRET_KEY", "").strip()
     if not key:
         key_file = data / "secret.key"
@@ -411,6 +433,7 @@ def create_app(
     app.secret_key = key
     init_storage(app, admin_password)
     register_routes(app)
+    app.extensions["release_manager"] = ReleaseManager(release, UPLOAD_LOCK)
     return app
 
 
@@ -1435,30 +1458,49 @@ def register_routes(app: Flask) -> None:
     @app.get("/api/admin/export_zip")
     @admin_required
     def api_admin_export_zip():
-        con = get_db()
-        rows = con.execute("SELECT * FROM images WHERE status='labeled' ORDER BY name").fetchall()
-        classes = get_classes(con)
-        mem = io.BytesIO()
-        uploads = Path(current_app.config["UPLOADS_DIR"])
-        with zipfile.ZipFile(mem, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-            for row in rows:
-                path = uploads / row["name"]
-                if not path.is_file():
-                    raise RuntimeError("已标定照片缺失：" + row["name"])
-                zf.write(path, arcname=f"images/{row['name']}")
-                try:
-                    boxes = json.loads(row["boxes_json"] or "[]")
-                except Exception:
-                    boxes = []
-                lines = [
-                    f"{int(b['cls'])} {float(b['cx']):.6f} {float(b['cy']):.6f} {float(b['w']):.6f} {float(b['h']):.6f}"
-                    for b in boxes
-                ]
-                zf.writestr(f"labels/{Path(row['name']).stem}.txt", ("\n".join(lines) + "\n") if lines else "", compress_type=zipfile.ZIP_DEFLATED)
-            zf.writestr("classes.txt", "\n".join(classes) + "\n", compress_type=zipfile.ZIP_DEFLATED)
-        mem.seek(0)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        return send_file(mem, mimetype="application/zip", as_attachment=True, download_name=f"yolo_labeled_{stamp}.zip")
+        return jsonify({"error": "浏览器内存同步导出已停用，请刷新页面后使用“打包并发布 Release”"}), 410
+
+    def public_release_job(job: dict | None) -> dict | None:
+        if not job:
+            return None
+        allowed = (
+            "job_id", "status", "stage", "created_at", "updated_at", "created_by",
+            "repository", "tag", "asset_name", "progress", "image_count", "box_count",
+            "class_count", "size", "sha256", "release_url", "error", "remote_status",
+            "remote_attempt", "transfer_attempt", "published_at",
+        )
+        return {key: job.get(key) for key in allowed if key in job}
+
+    @app.get("/api/admin/releases")
+    @admin_required
+    def api_admin_release_status():
+        manager = current_app.extensions["release_manager"]
+        return jsonify({
+            "ok": True,
+            "job": public_release_job(manager.latest()),
+            "config": public_release_config(manager.config),
+        })
+
+    @app.post("/api/admin/releases")
+    @admin_required
+    def api_admin_release_start():
+        manager = current_app.extensions["release_manager"]
+        job, error, code = manager.start(g.user["username"])
+        if not job:
+            return jsonify({"error": error}), code
+        payload = {"ok": code == 202, "job": public_release_job(job), "config": public_release_config(manager.config)}
+        if error:
+            payload["error"] = error
+        return jsonify(payload), code
+
+    @app.get("/api/admin/releases/<job_id>")
+    @admin_required
+    def api_admin_release_detail(job_id: str):
+        manager = current_app.extensions["release_manager"]
+        job = manager.get(job_id)
+        if not job:
+            return jsonify({"error": "发布任务不存在"}), 404
+        return jsonify({"ok": True, "job": public_release_job(job), "config": public_release_config(manager.config)})
 
 
 app = create_app()

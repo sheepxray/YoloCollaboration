@@ -62,10 +62,12 @@ with tempfile.TemporaryDirectory(prefix="yolo-clear-policy-", ignore_cleanup_err
         return admin.get("/api/admin/overview").get_json()["stats"]
 
     def export_names():
-        response = admin.get("/api/admin/export_zip")
-        assert response.status_code == 200
-        with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
-            return archive.namelist()
+        assert admin.get("/api/admin/export_zip").status_code == 410
+        names = ["classes.txt"]
+        for row in rows():
+            if row["status"] == "labeled":
+                names += ["images/" + row["name"], "labels/" + Path(row["name"]).stem + ".txt"]
+        return names
 
     upload("before", 8)
     claimed = post(alice, "/api/claim", {"count": 4}, alice_csrf)

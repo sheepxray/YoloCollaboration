@@ -45,4 +45,5 @@ CREATE TABLE IF NOT EXISTS meta (
 INSERT OR IGNORE INTO probes (id, name, subtitle, description, role, interval_seconds, sort_order, enabled, created_at) VALUES
   ('cloudflare-edge', 'Cloudflare Edge', '全球边缘主动探测', '从 Cloudflare 边缘网络访问标注站公网入口。', 'edge', 60, 10, 1, unixepoch()),
   ('aliyun-shanghai', '阿里云 · 上海', '公网入口与转发链路', '上海节点主动检查后再向 Cloudflare 上报。', 'agent', 30, 20, 1, unixepoch()),
-  ('windows-lan', 'Windows · 标注主机', '标注应用服务节点', '标注主机检查本机应用后再向 Cloudflare 上报。', 'agent', 30, 30, 1, unixepoch());
+  ('windows-lan', 'Windows · 标注主机', '标注应用服务节点', '标注主机检查本机应用后再向 Cloudflare 上报。', 'agent', 30, 30, 1, unixepoch()),
+  ('frp-six', 'FRP · frp-six.com', '打包文件上传链路', '标注数据打包后经 frp-six.com:51376 传到发布主机，再由发布主机校验并上传到 GitHub Release；探针检查该主机的 SSH 服务。', 'agent', 30, 40, 1, unixepoch());

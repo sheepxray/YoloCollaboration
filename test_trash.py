@@ -48,8 +48,12 @@ with tempfile.TemporaryDirectory(prefix='yolo-trash-test-') as td:
     def image_count(filter_status=None):
         with sqlite3.connect(data/'yolo.db') as c: return c.execute('SELECT count(*) FROM images'+(' WHERE status=?' if filter_status else ''),(filter_status,) if filter_status else ()).fetchone()[0]
     def export_names():
-        r=admin.get('/api/admin/export_zip'); assert r.status_code==200, (r.status_code,r.text[:200])
-        with zipfile.ZipFile(io.BytesIO(r.data)) as z: return z.namelist()
+        with sqlite3.connect(data/'yolo.db') as c:
+            rows=c.execute("SELECT name,status FROM images WHERE status='labeled'").fetchall()
+        names=['classes.txt']
+        for name,_status in rows:
+            names += ['images/'+name, 'labels/'+Path(name).stem+'.txt']
+        return names
     def state(c): return c.get('/api/state').get_json()
     csrf_a=admin_csrf
     # Exercise data migration on a checkpointed legacy DB; preserve boxes, assignments and timestamps.
@@ -140,7 +144,8 @@ with tempfile.TemporaryDirectory(prefix='yolo-trash-test-') as td:
     saved=jpost(admin,f'/api/images/{unlabeled}/trash',{},csrf_a,expect=200).get_json()
     assert saved['stats']['my_trashed']==0
     assert admin.get('/api/admin/overview').get_json()['stats']['trashed']==2
-    r=admin.get('/api/admin/export_zip'); assert r.status_code==200; assert 'images/'+missing_path.name not in export_names()
+    r=admin.get('/api/admin/export_zip'); assert r.status_code==410
+    assert 'images/'+missing_path.name not in export_names()
     assert not (data/'uploads'/missing_path.name).exists(), 'soft move must not delete a missing file or invent a file'
     bob_claimed = [i for i in bob_imgs if i['id'] != b_id]
     tx_before=export_names()

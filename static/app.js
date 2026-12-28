@@ -57,7 +57,13 @@ const S = {
   monitorHistoryError: '',
   monitorLastHistoryAt: 0,
   monitorRange: '24h',
-  monitorPolling: false
+  monitorPolling: false,
+  releaseJob: null,
+  releaseConfig: null,
+  releasePolling: false,
+  releaseSubmitting: false,
+  releaseRequestSeq: 0,
+  releaseNoticeJob: ''
 };
 
 let IMG = new Image();
@@ -179,6 +185,12 @@ function resetSessionState() {
   S.adminTrash = [];
   S.trashRequestSeq++;
   S.uploading = false;
+  S.releaseJob = null;
+  S.releaseConfig = null;
+  S.releasePolling = false;
+  S.releaseSubmitting = false;
+  S.releaseRequestSeq++;
+  S.releaseNoticeJob = '';
   S.clearingPool = false;
   S.clearingTrash = false;
   S.trashPreviewId = null;
@@ -247,7 +259,7 @@ async function showView(view) {
   $('#trashTab').classList.toggle('active', S.view === 'trash');
   $('#monitorTab').classList.toggle('active', S.view === 'monitor');
   if (S.view === 'admin') {
-    await loadAdmin();
+    await Promise.all([loadAdmin(), loadReleaseState()]);
   } else if (S.view === 'trash') {
     await Promise.all([loadAdmin(), loadTrash()]);
   } else if (S.view === 'monitor') {
@@ -990,6 +1002,7 @@ function renderAdmin() {
   clearBtn.title = d.stats.pool ? '永久删除资源池中尚未领取的照片' : '资源池目前没有待领取的照片';
   $('#trashNavCount').textContent = d.stats.trashed;
   renderClassStats(d);
+  renderReleasePanel();
   renderUsersTable();
   renderAdminImages();
 }
@@ -1553,37 +1566,158 @@ async function uploadFiles(fileList) {
   }
 }
 
-async function exportZip() {
+/* The release worker lives on the annotation server; the browser only sends
+   a small start request and polls progress. No archive is downloaded here. */
+const RELEASE_ACTIVE = ['queued', 'packaging', 'packaged', 'transferring', 'awaiting_release'];
+const RELEASE_REMOTE_LABELS = {
+  received: '数据包已送达发布主机，等待校验',
+  verifying: '发布主机正在校验数据包',
+  publishing: 'GitHub 正在上传数据包并创建 Release',
+  retry_wait: '发布主机遇到临时问题，将自动重试',
+  failed: '发布主机处理失败',
+  rejected: '发布主机拒绝了此任务'
+};
+
+function releaseSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+function releaseTime(value) {
+  const d = new Date(value || '');
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false });
+}
+
+function renderReleasePanel() {
+  const panel = $('#releasePanel');
+  if (!panel) return;
+  const job = S.releaseJob;
+  const cfg = S.releaseConfig;
+  const active = !!(job && RELEASE_ACTIVE.includes(job.status));
+  const failed = !!(job && job.status === 'failed');
+  const published = !!(job && job.status === 'published');
+  const badge = $('#releaseBadge');
+  let tone = active || (job && job.status === 'queued') ? 'running' : published ? 'success' : failed ? 'error' : 'idle';
+  let badgeText = !job ? (cfg && !cfg.enabled ? '未启用' : '尚未打包') : published ? '已发布' : failed ? '发布失败' : active ? '后台处理中' : '等待处理';
+  badge.className = 'release-badge ' + tone;
+  badge.innerHTML = '<i></i>' + badgeText;
+  panel.classList.toggle('is-success', published);
+  panel.classList.toggle('is-error', failed);
+
+  let stage = !job ? (cfg && cfg.enabled ? '准备就绪' : cfg ? '自动发布尚未启用' : '正在读取发布配置…') : (job.stage || '等待后台任务');
+  if (job && job.status === 'awaiting_release') {
+    const remoteStage = RELEASE_REMOTE_LABELS[job.remote_status];
+    if (remoteStage) stage = remoteStage;
+  }
+  $('#releaseStage').textContent = stage;
+  const rawPercent = job && job.progress ? Number(job.progress.percent) || 0 : 0;
+  const percent = published ? 100 : Math.max(0, Math.min(100, Math.round(rawPercent)));
+  $('#releasePercent').textContent = percent + '%';
+  $('#releaseBar').style.width = percent + '%';
+  const track = panel.querySelector('.release-track');
+  track.setAttribute('aria-valuenow', String(percent));
+  track.setAttribute('aria-valuetext', stage + ' ' + percent + '%');
+
+  const chips = [];
+  if (!job && cfg && cfg.enabled && S.admin && S.admin.stats) {
+    chips.push('<span class="release-chip"><b>' + (Number(S.admin.stats.labeled) || 0) + '</b> 张已标定待打包</span>');
+  }
+  if (job) {
+    if (job.image_count > 0) chips.push('<span class="release-chip"><b>' + job.image_count + '</b> 张图片</span>');
+    if (job.box_count > 0) chips.push('<span class="release-chip"><b>' + job.box_count + '</b> 个标注框</span>');
+    if (job.class_count > 0) chips.push('<span class="release-chip"><b>' + job.class_count + '</b> 个类别</span>');
+    if (job.size > 0) chips.push('<span class="release-chip">数据包 <b>' + releaseSize(job.size) + '</b></span>');
+    if (job.tag) chips.push('<span class="release-chip">标签 <b>' + esc(job.tag) + '</b></span>');
+    if (job.release_url) chips.push('<span class="release-chip"><b>' + (published ? '已发布到 GitHub' : '远端处理中') + '</b></span>');
+    const when = releaseTime(job.published_at || job.updated_at);
+    if (when) chips.push('<span class="release-chip">' + (published ? '发布时间' : '最近更新') + ' <b>' + esc(when) + '</b></span>');
+  }
+  $('#releaseMeta').innerHTML = chips.join('');
+  const err = $('#releaseError');
+  err.classList.toggle('hidden', !failed && !(cfg && !cfg.enabled));
+  err.textContent = failed ? (job.error || '后台打包发布失败，请查看服务日志') : (cfg && !cfg.enabled ? '自动发布尚未启用，请联系管理员配置 SSH 发布凭据和 GitHub CLI 接收器。' : '');
+
+  const dest = $('#releaseDestination');
+  const repo = (cfg && cfg.repository) || 'sheepxray/YoloCollaboration';
+  dest.textContent = cfg && cfg.enabled
+    ? '打包位置 192.168.3.25 → SSH 发布主机 ' + (cfg.frp_host || 'frp-six.com') + ' → ' + repo
+    : '目标仓库 ' + repo + ' · 自动发布尚未启用';
+  const link = $('#releaseLink');
+  const validLink = published && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(job.release_url || '');
+  link.classList.toggle('hidden', !validLink);
+  if (validLink) link.href = job.release_url; else link.removeAttribute('href');
+
   const btn = $('#exportZipBtn');
-  const old = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '正在打包…';
-  try {
-    let r;
-    try { r = await fetch('api/admin/export_zip', { credentials: 'same-origin' }); }
-    catch (err) { toast('导出失败，请检查网络'); return; }
-    if (r.status === 401) { handleSessionExpired(); return; }
-    if (!r.ok) {
-      let msg = '导出失败';
-      try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (err) {}
-      toast(msg);
-      return;
+  if (btn) {
+    const busy = S.releaseSubmitting || active;
+    btn.disabled = busy || !cfg || !cfg.enabled || !S.admin || !S.admin.stats.labeled;
+    btn.textContent = !cfg ? '读取发布配置…' : busy ? '正在打包发布…' : failed ? '重新打包并发布' : published ? '再次打包并发布' : '打包并发布 Release';
+    btn.title = btn.disabled && !busy
+      ? (!cfg || !cfg.enabled ? '自动发布尚未启用' : '当前没有已标定照片')
+      : '在服务器后台打包，并自动发布到 GitHub Release';
+  }
+}
+
+async function loadReleaseState(showError = false) {
+  const seq = ++S.releaseRequestSeq;
+  const res = await request('api/admin/releases');
+  if (seq !== S.releaseRequestSeq) return false;
+  if (!res.ok) {
+    if (showError && res.status !== 401) toast(res.data.error || '读取发布状态失败');
+    return false;
+  }
+  const previous = S.releaseJob;
+  S.releaseJob = res.data.job || null;
+  S.releaseConfig = res.data.config || { enabled: false, repository: '' };
+  if (previous && S.releaseJob && previous.job_id === S.releaseJob.job_id && S.releaseNoticeJob !== S.releaseJob.job_id) {
+    if (RELEASE_ACTIVE.includes(previous.status) && S.releaseJob.status === 'published') {
+      S.releaseNoticeJob = S.releaseJob.job_id;
+      toast('GitHub Release 已自动发布', 4200);
+    } else if (RELEASE_ACTIVE.includes(previous.status) && S.releaseJob.status === 'failed') {
+      S.releaseNoticeJob = S.releaseJob.job_id;
+      toast('后台发布失败，请查看原因', 4200);
     }
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const d = new Date();
-    const pad = n => String(n).padStart(2, '0');
-    a.href = url;
-    a.download = 'yolo_labeled_' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '_' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.zip';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    toast('导出包已生成，包含已标定图片与 YOLO 标签');
+  }
+  renderReleasePanel();
+  return true;
+}
+
+async function pollRelease() {
+  if (!S.user || S.user.role !== 'admin' || S.view !== 'admin' || document.hidden || S.releasePolling) return;
+  if (!S.releaseJob || !RELEASE_ACTIVE.includes(S.releaseJob.status)) return;
+  S.releasePolling = true;
+  try { await loadReleaseState(false); }
+  finally { S.releasePolling = false; }
+}
+
+async function exportZip() {
+  if (S.releaseSubmitting || (S.releaseJob && RELEASE_ACTIVE.includes(S.releaseJob.status))) return;
+  const cfg = S.releaseConfig;
+  if (!cfg || !cfg.enabled) { toast('自动发布尚未启用，请先配置发布主机'); return; }
+  const count = Number((S.admin && S.admin.stats && S.admin.stats.labeled) || 0);
+  if (!count) { toast('当前没有已标定照片，无法打包发布'); return; }
+  const repo = cfg.repository || 'sheepxray/YoloCollaboration';
+  if (!confirm('立即打包当前 ' + count + ' 张已标定照片并发布到 GitHub Release？\n\n打包会在 192.168.3.25 后台进行，完成后自动发送到 ' + (cfg.frp_host || 'frp-six.com') + '，由发布主机推送到 ' + repo + '。\n\n此次快照只包含点击时已标定且未进入回收池的数据；之后的修改不会进入本包。')) return;
+  S.releaseSubmitting = true;
+  renderReleasePanel();
+  try {
+    const res = await request('api/admin/releases', { method: 'POST' });
+    if (res.data && res.data.config) S.releaseConfig = res.data.config;
+    if (res.data && res.data.job) {
+      S.releaseJob = res.data.job;
+      if (res.data.job.job_id) S.releaseNoticeJob = res.data.job.job_id;
+    }
+    if (!res.ok) {
+      toast(res.data.error || '启动打包发布失败', 4400);
+    } else {
+      toast('已开始后台打包，完成后将自动发布到 GitHub Release', 3800);
+    }
   } finally {
-    btn.disabled = false;
-    btn.textContent = old;
+    S.releaseSubmitting = false;
+    renderReleasePanel();
   }
 }
 
@@ -2010,6 +2144,7 @@ async function boot() {
   bindEvents();
   setInterval(pollSummary, 4000);
   setInterval(pollMonitor, 5000);
+  setInterval(pollRelease, 2000);
   const res = await request('api/me');
   if (res.ok && res.data.authenticated) {
     S.user = res.data.user;

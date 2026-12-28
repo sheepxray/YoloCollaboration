@@ -16,6 +16,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,13 +42,25 @@ def read_config(path: Path) -> dict:
         raise ValueError("探针凭证格式无效")
     if not isinstance(probe_id, str) or not 2 <= len(probe_id) <= 64:
         raise ValueError("probe_id 无效")
-    if not isinstance(check_url, str) or not (check_url.startswith("https://") or check_url.startswith("http://127.0.0.1:")):
-        raise ValueError("check_url 需为 https 地址或本机 127.0.0.1 HTTP 地址")
+    tcp_target = None
+    if isinstance(check_url, str) and check_url.startswith("tcp://127.0.0.1:"):
+        try:
+            parsed = urllib.parse.urlsplit(check_url)
+            tcp_target = parsed.port
+            if parsed.hostname != "127.0.0.1" or tcp_target is None or not 1 <= tcp_target <= 65535 or parsed.path or parsed.query or parsed.username:
+                tcp_target = None
+        except ValueError:
+            tcp_target = None
+        if tcp_target is None:
+            raise ValueError("check_url 的 TCP 端口无效")
+    elif not isinstance(check_url, str) or not (check_url.startswith("https://") or check_url.startswith("http://127.0.0.1:")):
+        raise ValueError("check_url 需为 https 地址、本机 127.0.0.1 HTTP 地址或本机 TCP 地址")
     if not isinstance(interval, int) or isinstance(interval, bool) or not 10 <= interval <= 300:
         raise ValueError("interval_seconds 需为 10–300 的整数")
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 3 <= timeout <= 30:
         raise ValueError("request_timeout_seconds 需为 3–30 的整数")
     return {"endpoint": endpoint, "token": token, "probe_id": probe_id, "check_url": check_url,
+            "tcp_port": tcp_target,
             "interval_seconds": interval, "request_timeout_seconds": timeout}
 
 
@@ -93,6 +106,19 @@ def classify(exc: BaseException) -> str:
 
 def active_check(config: dict, ssl_context: ssl.SSLContext) -> dict:
     started = time.monotonic()
+    if config.get("tcp_port") is not None:
+        # A local TCP handshake is direct evidence that this host and its
+        # management service are reachable. No HTTP status exists for this path.
+        try:
+            with socket.create_connection(("127.0.0.1", config["tcp_port"]), timeout=config["request_timeout_seconds"]):
+                pass
+            latency = min(600000, round((time.monotonic() - started) * 1000))
+            return {"ok": True, "latency_ms": latency, "http_status": None}
+        except Exception as exc:
+            latency = min(600000, round((time.monotonic() - started) * 1000))
+            error = "timeout" if isinstance(exc, (TimeoutError, socket.timeout)) else (
+                "tcp_refused" if isinstance(exc, ConnectionRefusedError) else "network_error")
+            return {"ok": False, "latency_ms": latency, "http_status": None, "error": error}
     req = urllib.request.Request(config["check_url"], method="GET", headers={
         "Accept": "text/html,application/xhtml+xml",
         "User-Agent": USER_AGENT,

@@ -105,8 +105,8 @@
     const online = status === 'online';
     const latency = p.last_latency_ms == null ? '—' : `${Math.round(p.last_latency_ms)} ms`;
     let small;
-    if (status === 'online') small = `HTTP ${p.last_http_status == null ? 200 : p.last_http_status}`;
-    else if (status === 'offline') small = p.stale ? '已超过心跳阈值' : (p.last_error || `HTTP ${p.last_http_status == null ? '—' : p.last_http_status}`);
+    if (status === 'online') small = p.last_http_status == null ? 'TCP 已连通' : `HTTP ${p.last_http_status}`;
+    else if (status === 'offline') small = p.stale ? '已超过心跳阈值' : (p.last_error || (p.last_http_status == null ? '连通性检查失败' : `HTTP ${p.last_http_status}`));
     else small = '尚无检查结果';
     let errorLine = '';
     if (status === 'offline') {
