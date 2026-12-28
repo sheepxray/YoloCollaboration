@@ -33,8 +33,9 @@ from pathlib import Path
 JOB_RE = re.compile(r"^rel-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$")
 TAG_RE = re.compile(r"^dataset-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
 ASSET_RE = re.compile(r"^yolo_labeled_[0-9]{8}_[0-9]{6}_[a-f0-9]{8}\.zip$")
-TERMINAL = {"published", "failed"}
+TERMINAL = {"published", "failed", "ready_download"}
 ACTIVE = {"queued", "packaging", "packaged", "uploading", "transferring", "awaiting_release"}
+MODES = {"auto", "direct", "frp", "download"}
 LOCAL_STAGES = {
     "queued": "等待后台任务",
     "packaging": "正在打包",
@@ -43,6 +44,7 @@ LOCAL_STAGES = {
     "transferring": "正在改用 FRP 备用线路发布",
     "awaiting_release": "等待 GitHub Release 发布",
     "published": "已发布",
+    "ready_download": "打包完成，可下载",
     "failed": "发布失败",
 }
 
@@ -280,9 +282,17 @@ class ReleaseManager:
                 raise RuntimeError("发布任务不存在")
             job.update(changes)
             job["updated_at"] = utc_now()
-            job["stage"] = LOCAL_STAGES.get(job["status"], job["status"])
+            job["stage"] = self._stage_for(job["status"], job.get("mode", "direct"))
             atomic_write_json(path, job)
             return job
+
+    @staticmethod
+    def _stage_for(status: str, mode: str) -> str:
+        if mode == "frp" and status == "transferring":
+            return "正在经 FRP 指定线路发布"
+        if mode == "frp" and status == "awaiting_release":
+            return "等待发布主机完成 GitHub Release"
+        return LOCAL_STAGES.get(status, status)
 
     def get(self, job_id: str) -> dict | None:
         if not JOB_RE.fullmatch(job_id):
@@ -307,11 +317,15 @@ class ReleaseManager:
         job = self.latest()
         return job if job and job.get("status") in ACTIVE else None
 
-    def config_error(self) -> str:
+    def config_error(self, mode: str = "direct") -> str:
+        if mode == "download":
+            return ""
         if not self.enabled:
             return "自动发布尚未启用，请配置发布主机后重试"
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repository):
             return "GitHub 目标仓库配置无效"
+        if mode == "direct" and not self.direct_enabled:
+            return "Windows 直传尚未启用，请改用 FRP 发布"
         for key in ("frp_host", "frp_port", "frp_user", "identity_file", "known_hosts_file", "remote_root"):
             if not self.config.get(key):
                 return "发布主机配置不完整：" + key
@@ -321,8 +335,10 @@ class ReleaseManager:
             return "发布主机 SSH 指纹尚未配置"
         return ""
 
-    def start(self, username: str) -> tuple[dict | None, str, int]:
-        error = self.config_error()
+    def start(self, username: str, mode: str = "auto") -> tuple[dict | None, str, int]:
+        if mode not in MODES:
+            return None, "不支持的打包方式", 400
+        error = self.config_error(mode)
         if error:
             return None, error, 503
         with self._state_lock:
@@ -336,7 +352,7 @@ class ReleaseManager:
                 finally:
                     con.close()
             if not count:
-                return None, "当前没有已标定照片，无法打包发布", 400
+                return None, "当前没有已标定照片，无法打包" + ("下载" if mode == "download" else "发布"), 400
             now = datetime.now(timezone.utc)
             token = now.strftime("%Y%m%dT%H%M%SZ")
             suffix = secrets.token_hex(4)
@@ -344,13 +360,15 @@ class ReleaseManager:
             tag = f"dataset-{now.strftime('%Y%m%d')}-{now.strftime('%H%M%S')}-{suffix}"
             asset = f"yolo_labeled_{now.strftime('%Y%m%d')}_{now.strftime('%H%M%S')}_{suffix}.zip"
             job = {
-                "job_id": job_id, "status": "queued", "stage": LOCAL_STAGES["queued"],
+                "job_id": job_id, "status": "queued", "stage": self._stage_for("queued", mode), "mode": mode,
                 "created_at": utc_now(), "updated_at": utc_now(), "created_by": username,
                 "repository": self.repository, "tag": tag, "asset_name": asset,
                 "progress": {"phase": "queued", "current": 0, "total": count, "percent": 0},
                 "image_count": 0, "box_count": 0, "class_count": 0,
                 "size": 0, "sha256": "", "release_url": "", "error": "",
-                "remote_status": "", "upload_route": "direct" if self.direct_enabled else "frp",
+                "remote_status": "", "upload_route": (
+                    ("direct" if self.direct_enabled else "frp") if mode in {"auto", "direct"} else mode
+                ),
                 "direct_error": "",
             }
             atomic_write_json(self.state_dir / (job_id + ".json"), job)
@@ -364,6 +382,13 @@ class ReleaseManager:
         stage_dir = self.work_root / job_id
         try:
             job = self._package(job_id, stage_dir)
+            if job.get("mode") == "download":
+                job = self._write(
+                    job_id, status="ready_download", completed_at=utc_now(), error="",
+                    progress={"phase": "ready_download", "current": 1, "total": 1, "percent": 100},
+                )
+                self._prune_packages()
+                return
             self._publish(job_id, job, stage_dir)
         except Exception as exc:
             self._write(job_id, status="failed", error=clean_error(exc), progress={"phase": "failed", "current": 0, "total": 0, "percent": 0})
@@ -504,7 +529,7 @@ class ReleaseManager:
     def _publish(self, job_id: str, job: dict, stage_dir: Path) -> None:
         """Try Windows direct upload first; only a failed attempt reaches frp."""
         manifest = self._manifest(job)
-        if self.direct_enabled:
+        if job.get("mode", "auto") in {"auto", "direct"} and self.direct_enabled:
             direct_root = stage_dir / "github-direct"
             self._write(job_id, status="uploading", upload_route="direct", upload_attempt=1,
                         direct_error="", progress={"phase": "direct_upload", "current": 0, "total": 1, "percent": 100})
@@ -583,20 +608,31 @@ class ReleaseManager:
                     progress={"phase": "failed", "current": 1, "total": 1, "percent": 100})
 
     def _prune_packages(self) -> None:
-        """Keep a few recent ready archives locally; GitHub and the receiver retain published copies."""
-        keep = max(0, int(self.config.get("keep_local_packages", 3)))
-        published = []
-        for path in self.state_dir.glob("rel-*.json"):
-            job = read_json(path)
-            if job and job.get("status") == "published" and job.get("package"):
-                published.append((str(job.get("published_at") or job.get("created_at") or ""), Path(job["package"])))
-        published.sort(key=lambda item: item[0], reverse=True)
-        for _stamp, package in published[keep:]:
-            try:
-                if package.resolve().parent == self.packages_dir.resolve() and package.is_file():
-                    package.unlink()
-            except OSError:
-                pass
+        """Retain recent local copies for published and browser-download jobs."""
+        groups = (
+            ("published", "published_at", "keep_local_packages", 3),
+            ("ready_download", "completed_at", "keep_download_packages", 2),
+        )
+        for status, stamp_key, keep_key, default_keep in groups:
+            keep = max(0, int(self.config.get(keep_key, default_keep)))
+            ready = []
+            for path in self.state_dir.glob("rel-*.json"):
+                candidate = read_json(path)
+                if candidate and candidate.get("status") == status and candidate.get("package"):
+                    ready.append((
+                        str(candidate.get(stamp_key) or candidate.get("created_at") or ""),
+                        str(candidate.get("created_at") or ""),
+                        path.stat().st_mtime_ns,
+                        str(candidate.get("job_id") or ""),
+                        Path(candidate["package"]),
+                    ))
+            ready.sort(key=lambda item: item[:4], reverse=True)
+            for _stamp, _created, _mtime_ns, _job_id, package in ready[keep:]:
+                try:
+                    if package.resolve().parent == self.packages_dir.resolve() and package.is_file():
+                        package.unlink()
+                except OSError:
+                    pass
 
 
 def public_release_config(config: dict) -> dict:

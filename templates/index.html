@@ -146,7 +146,11 @@
         </div>
         <div class="admin-head-actions">
           <button id="adminRefreshBtn" class="btn ghost" type="button">刷新数据</button>
-          <button id="exportZipBtn" class="btn primary" type="button">打包并发布 Release</button>
+          <div class="release-action-group" role="group" aria-label="打包方式">
+            <button id="exportZipBtn" class="btn primary" type="button">直传 GitHub</button>
+            <button id="releaseFrpBtn" class="btn ghost" type="button">经 FRP 发布</button>
+            <button id="releaseDownloadBtn" class="btn ghost" type="button">打包下载 ZIP</button>
+          </div>
         </div>
       </div>
 
@@ -175,7 +179,7 @@
           <div class="release-heading">
             <span class="eyebrow">DATASET RELEASE</span>
             <h2 id="releaseTitle">打包并发布到 GitHub</h2>
-            <p class="muted small">在标注服务器后台生成快照包，经 SSH 发到发布主机，再由 GitHub CLI 自动创建 Release。只包含已标定且未进入回收池的照片。</p>
+            <p class="muted small">三种方式都会在标注服务器后台生成同一类快照，只包含已标定且未进入回收池的照片。直传失败会自动经 FRP 回退；FRP 发布与浏览器下载需要确认。</p>
           </div>
           <span id="releaseBadge" class="release-badge idle"><i></i>尚未打包</span>
         </div>

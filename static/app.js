@@ -63,7 +63,8 @@ const S = {
   releasePolling: false,
   releaseSubmitting: false,
   releaseRequestSeq: 0,
-  releaseNoticeJob: ''
+  releaseNoticeJob: '',
+  releaseDownloadStarted: ''
 };
 
 let IMG = new Image();
@@ -1599,12 +1600,14 @@ function renderReleasePanel() {
   const active = !!(job && RELEASE_ACTIVE.includes(job.status));
   const failed = !!(job && job.status === 'failed');
   const published = !!(job && job.status === 'published');
+  const downloadReady = !!(job && job.status === 'ready_download');
+  const completed = published || downloadReady;
   const badge = $('#releaseBadge');
-  let tone = active || (job && job.status === 'queued') ? 'running' : published ? 'success' : failed ? 'error' : 'idle';
-  let badgeText = !job ? (cfg && !cfg.enabled ? '未启用' : '尚未打包') : published ? '已发布' : failed ? '发布失败' : active ? '后台处理中' : '等待处理';
+  let tone = active || (job && job.status === 'queued') ? 'running' : completed ? 'success' : failed ? 'error' : 'idle';
+  let badgeText = !job ? (cfg && !cfg.enabled ? '未启用' : '尚未打包') : published ? '已发布' : downloadReady ? '可下载' : failed ? '发布失败' : active ? '后台处理中' : '等待处理';
   badge.className = 'release-badge ' + tone;
   badge.innerHTML = '<i></i>' + badgeText;
-  panel.classList.toggle('is-success', published);
+  panel.classList.toggle('is-success', completed);
   panel.classList.toggle('is-error', failed);
 
   let stage = !job ? (cfg && cfg.enabled ? '准备就绪' : cfg ? '自动发布尚未启用' : '正在读取发布配置…') : (job.stage || '等待后台任务');
@@ -1614,7 +1617,7 @@ function renderReleasePanel() {
   }
   $('#releaseStage').textContent = stage;
   const rawPercent = job && job.progress ? Number(job.progress.percent) || 0 : 0;
-  const percent = published ? 100 : Math.max(0, Math.min(100, Math.round(rawPercent)));
+  const percent = completed ? 100 : Math.max(0, Math.min(100, Math.round(rawPercent)));
   $('#releasePercent').textContent = percent + '%';
   $('#releaseBar').style.width = percent + '%';
   const track = panel.querySelector('.release-track');
@@ -1631,40 +1634,106 @@ function renderReleasePanel() {
     if (job.class_count > 0) chips.push('<span class="release-chip"><b>' + job.class_count + '</b> 个类别</span>');
     if (job.size > 0) chips.push('<span class="release-chip">数据包 <b>' + releaseSize(job.size) + '</b></span>');
     if (job.tag) chips.push('<span class="release-chip">标签 <b>' + esc(job.tag) + '</b></span>');
-    if (job.upload_route === 'direct' && !published) chips.push('<span class="release-chip"><b>Windows 直传 GitHub</b></span>');
-    if (job.upload_route === 'frp' && job.direct_error) chips.push('<span class="release-chip"><b>' + (published ? 'FRP 回退发布成功' : 'FRP 备用线路') + '</b></span>');
+    if (job.upload_route === 'direct' && !published && job.mode !== 'download') chips.push('<span class="release-chip"><b>Windows 直传 GitHub</b></span>');
+    if (job.mode === 'frp') chips.push('<span class="release-chip"><b>' + (published ? '已通过 FRP 指定线路发布' : 'FRP 指定线路') + '</b></span>');
+    else if (job.upload_route === 'frp' && job.direct_error) chips.push('<span class="release-chip"><b>' + (published ? 'FRP 回退发布成功' : 'FRP 备用线路') + '</b></span>');
+    if (job.mode === 'download') chips.push('<span class="release-chip"><b>浏览器下载 · 不上传 GitHub</b></span>');
     if (job.release_url) chips.push('<span class="release-chip"><b>' + (published ? '已发布到 GitHub' : '远端处理中') + '</b></span>');
-    const when = releaseTime(job.published_at || job.updated_at);
-    if (when) chips.push('<span class="release-chip">' + (published ? '发布时间' : '最近更新') + ' <b>' + esc(when) + '</b></span>');
+    const when = releaseTime(job.published_at || job.completed_at || job.updated_at);
+    if (when) chips.push('<span class="release-chip">' + (published ? '发布时间' : downloadReady ? '打包完成' : '最近更新') + ' <b>' + esc(when) + '</b></span>');
   }
   $('#releaseMeta').innerHTML = chips.join('');
   const err = $('#releaseError');
   const fallbackNote = job && job.direct_error && job.upload_route === 'frp'
     ? '直传未成功，已自动改用 FRP 备用线路：' + job.direct_error : '';
   err.classList.toggle('hidden', !failed && !fallbackNote && !(cfg && !cfg.enabled));
-  err.textContent = failed ? (job.error || '后台打包发布失败，请查看服务日志') : (fallbackNote || (cfg && !cfg.enabled ? '自动发布尚未启用，请联系管理员配置 GitHub 发布凭据或备用线路。' : ''));
+  err.textContent = failed ? (job.error || '后台任务失败，请查看服务日志') : (fallbackNote || (cfg && !cfg.enabled ? 'GitHub 自动发布尚未启用，仍可使用“打包下载 ZIP”。' : ''));
 
   const dest = $('#releaseDestination');
   const repo = (cfg && cfg.repository) || 'sheepxray/YoloCollaboration';
-  dest.textContent = cfg && cfg.enabled
-    ? (cfg.direct_enabled
-      ? '打包位置 192.168.3.25 → 优先直传 GitHub ' + repo + '（失败自动改用 FRP）'
-      : '打包位置 192.168.3.25 → SSH 发布主机 ' + (cfg.frp_host || 'frp-six.com') + ' → ' + repo)
-    : '目标仓库 ' + repo + ' · 自动发布尚未启用';
+  dest.textContent = job && job.mode === 'download'
+    ? '打包位置 192.168.3.25 → 打包完成后由浏览器下载 ZIP，不上传 GitHub'
+    : job && job.mode === 'frp'
+      ? '打包位置 192.168.3.25 → FRP 发布主机 ' + ((cfg && cfg.frp_host) || 'frp-six.com') + ' → ' + repo
+      : cfg && cfg.enabled
+      ? (cfg.direct_enabled
+        ? '打包位置 192.168.3.25 → 优先直传 GitHub ' + repo + '（失败自动改用 FRP）'
+        : '打包位置 192.168.3.25 → SSH 发布主机 ' + (cfg.frp_host || 'frp-six.com') + ' → ' + repo)
+      : '目标仓库 ' + repo + ' · GitHub 自动发布尚未启用';
   const link = $('#releaseLink');
   const validLink = published && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(job.release_url || '');
-  link.classList.toggle('hidden', !validLink);
-  if (validLink) link.href = job.release_url; else link.removeAttribute('href');
-
-  const btn = $('#exportZipBtn');
-  if (btn) {
-    const busy = S.releaseSubmitting || active;
-    btn.disabled = busy || !cfg || !cfg.enabled || !S.admin || !S.admin.stats.labeled;
-    btn.textContent = !cfg ? '读取发布配置…' : busy ? '正在打包发布…' : failed ? '重新打包并发布' : published ? '再次打包并发布' : '打包并发布 Release';
-    btn.title = btn.disabled && !busy
-      ? (!cfg || !cfg.enabled ? '自动发布尚未启用' : '当前没有已标定照片')
-      : '在标注服务器后台打包，优先从本机直传 GitHub，失败自动改用 FRP 备用线路';
+  const canDownload = downloadReady && job.mode === 'download' && !!job.job_id;
+  link.classList.toggle('hidden', !validLink && !canDownload);
+  if (validLink) {
+    link.href = job.release_url;
+    link.target = '_blank';
+    link.textContent = '查看 GitHub Release →';
+  } else if (canDownload) {
+    link.href = 'api/admin/releases/' + encodeURIComponent(job.job_id) + '/download';
+    link.target = '';
+    link.textContent = '下载 ZIP →';
+  } else {
+    link.removeAttribute('href');
+    link.textContent = '';
   }
+
+  const busy = S.releaseSubmitting || active;
+  const loaded = !!cfg;
+  const hasData = !!(S.admin && S.admin.stats && Number(S.admin.stats.labeled) > 0);
+  const directBtn = $('#exportZipBtn');
+  if (directBtn) {
+    directBtn.disabled = busy || !hasData || !loaded || !cfg.enabled || !cfg.direct_enabled;
+    directBtn.title = busy ? '后台正在处理当前打包任务'
+      : !loaded ? '正在读取发布配置'
+        : !cfg.enabled || !cfg.direct_enabled ? '当前未启用 Windows 直传 GitHub'
+          : !hasData ? '当前没有已标定照片' : '后台打包后从 192.168.3.25 优先直传 GitHub；直传失败会自动经 FRP 发布';
+  }
+  const frpBtn = $('#releaseFrpBtn');
+  if (frpBtn) {
+    frpBtn.disabled = busy || !hasData || !loaded || !cfg.enabled;
+    frpBtn.title = busy ? '后台正在处理当前打包任务'
+      : !loaded ? '正在读取发布配置'
+        : !cfg.enabled ? 'FRP 发布尚未启用'
+          : !hasData ? '当前没有已标定照片' : '确认后强制经 ' + ((cfg && cfg.frp_host) || 'frp-six.com') + ' 发布，不尝试 Windows 直传';
+  }
+  const downloadBtn = $('#releaseDownloadBtn');
+  if (downloadBtn) {
+    downloadBtn.disabled = busy || !hasData || !loaded;
+    downloadBtn.title = busy ? '后台正在处理当前打包任务'
+      : !loaded ? '正在读取发布配置'
+        : !hasData ? '当前没有已标定照片' : '确认后仅在后台打包，完成后触发浏览器下载 ZIP，不上传 GitHub';
+  }
+}
+
+function pendingReleaseDownload() {
+  try { return sessionStorage.getItem('yoloReleaseDownloadJob') || ''; } catch (_) { return ''; }
+}
+
+function clearPendingReleaseDownload(jobId = '') {
+  try {
+    if (!jobId || sessionStorage.getItem('yoloReleaseDownloadJob') === jobId) sessionStorage.removeItem('yoloReleaseDownloadJob');
+  } catch (_) { /* 浏览器禁用存储时，当前页仍可用“下载 ZIP”按钮取回已完成的包 */ }
+}
+
+function triggerReleaseDownload(job) {
+  if (!job || job.mode !== 'download' || job.status !== 'ready_download') return;
+  const a = document.createElement('a');
+  a.href = 'api/admin/releases/' + encodeURIComponent(job.job_id) + '/download';
+  a.download = job.asset_name || 'yolo-labeled.zip';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function maybeTriggerPendingReleaseDownload() {
+  const job = S.releaseJob;
+  if (!job || job.mode !== 'download' || job.status !== 'ready_download') return false;
+  if (S.releaseDownloadStarted === job.job_id || pendingReleaseDownload() !== job.job_id) return false;
+  S.releaseDownloadStarted = job.job_id;
+  clearPendingReleaseDownload(job.job_id);
+  triggerReleaseDownload(job);
+  return true;
 }
 
 async function loadReleaseState(showError = false) {
@@ -1685,9 +1754,14 @@ async function loadReleaseState(showError = false) {
     } else if (RELEASE_ACTIVE.includes(previous.status) && S.releaseJob.status === 'failed') {
       S.releaseNoticeJob = S.releaseJob.job_id;
       toast('后台发布失败，请查看原因', 4200);
+    } else if (RELEASE_ACTIVE.includes(previous.status) && S.releaseJob.status === 'ready_download') {
+      S.releaseNoticeJob = S.releaseJob.job_id;
+      toast('ZIP 已打包完成，正在开始浏览器下载', 4600);
     }
   }
+  if (S.releaseJob && S.releaseJob.status === 'failed') clearPendingReleaseDownload(S.releaseJob.job_id);
   renderReleasePanel();
+  maybeTriggerPendingReleaseDownload();
   return true;
 }
 
@@ -1699,30 +1773,43 @@ async function pollRelease() {
   finally { S.releasePolling = false; }
 }
 
-async function exportZip() {
+async function exportZip(mode = 'auto') {
   if (S.releaseSubmitting || (S.releaseJob && RELEASE_ACTIVE.includes(S.releaseJob.status))) return;
   const cfg = S.releaseConfig;
-  if (!cfg || !cfg.enabled) { toast('自动发布尚未启用，请先配置发布主机'); return; }
   const count = Number((S.admin && S.admin.stats && S.admin.stats.labeled) || 0);
-  if (!count) { toast('当前没有已标定照片，无法打包发布'); return; }
+  if (!count) { toast('当前没有已标定照片，无法打包'); return; }
+  if (mode !== 'download' && (!cfg || !cfg.enabled)) { toast('GitHub 自动发布尚未启用，可使用“打包下载 ZIP”'); return; }
+  if (mode === 'direct' && !cfg.direct_enabled) { toast('当前未启用 Windows 直传 GitHub'); return; }
   const repo = cfg.repository || 'sheepxray/YoloCollaboration';
-  const routeNote = cfg.direct_enabled
-    ? '打包会在 192.168.3.25 后台进行，完成后优先从本机直传 ' + repo + '；若直传失败，自动改用 FRP 备用线路发布。'
-    : '打包会在 192.168.3.25 后台进行，完成后自动发送到 ' + (cfg.frp_host || 'frp-six.com') + '，由发布主机推送到 ' + repo + '。';
-  if (!confirm('立即打包当前 ' + count + ' 张已标定照片并发布到 GitHub Release？\n\n' + routeNote + '\n\n此次快照只包含点击时已标定且未进入回收池的数据；之后的修改不会进入本包。')) return;
+  const snapshotNote = '此次快照包含点击时已标定且未进入回收池的 ' + count + ' 张照片；之后的修改不会进入本包。';
+  if (mode === 'frp') {
+    const note = '将跳过 Windows 直传，由 192.168.3.25 把本次 ZIP 发送到 ' + ((cfg && cfg.frp_host) || 'frp-six.com') + '，再由发布主机上传到 GitHub ' + repo + ' 的 Release。';
+    if (!confirm('确认强制经 FRP 发布当前数据？\n\n' + note + '\n\n' + snapshotNote)) return;
+  } else if (mode === 'download') {
+    const note = '只在 192.168.3.25 后台打包，完成后自动由当前浏览器下载 ZIP，不会上传到 GitHub。大包请保持此页面打开并预留磁盘空间。';
+    if (!confirm('确认打包并下载 ZIP？\n\n' + note + '\n\n' + snapshotNote)) return;
+  }
   S.releaseSubmitting = true;
   renderReleasePanel();
   try {
-    const res = await request('api/admin/releases', { method: 'POST' });
+    const res = await request('api/admin/releases', { method: 'POST', body: { mode } });
     if (res.data && res.data.config) S.releaseConfig = res.data.config;
     if (res.data && res.data.job) {
       S.releaseJob = res.data.job;
       if (res.data.job.job_id) S.releaseNoticeJob = res.data.job.job_id;
     }
     if (!res.ok) {
-      toast(res.data.error || '启动打包发布失败', 4400);
+      toast(res.data.error || '启动后台打包失败', 4400);
     } else {
-      toast('已开始后台打包，完成后将自动发布到 GitHub Release', 3800);
+      if (mode === 'download') {
+        try { sessionStorage.setItem('yoloReleaseDownloadJob', S.releaseJob.job_id); } catch (_) { /* 手动下载入口仍可用 */ }
+        if (maybeTriggerPendingReleaseDownload()) toast('ZIP 已打包完成，正在开始浏览器下载', 4400);
+        else toast('已开始后台打包，完成后将自动下载 ZIP', 4200);
+      } else if (mode === 'frp') {
+        toast('已开始后台打包，将强制经 FRP 发布', 3800);
+      } else {
+        toast('已开始后台打包，优先直传 GitHub，失败自动改用 FRP', 3800);
+      }
     }
   } finally {
     S.releaseSubmitting = false;
@@ -2108,7 +2195,9 @@ function bindEvents() {
   $('#adminRefreshBtn').addEventListener('click', async () => {
     if (await loadAdmin()) toast('数据已刷新');
   });
-  $('#exportZipBtn').addEventListener('click', exportZip);
+  $('#exportZipBtn').addEventListener('click', () => exportZip('direct'));
+  $('#releaseFrpBtn').addEventListener('click', () => exportZip('frp'));
+  $('#releaseDownloadBtn').addEventListener('click', () => exportZip('download'));
   $('#createUserForm').addEventListener('submit', createUser);
   $('#usersTable').addEventListener('click', onUserAction);
   $('#adminImagesTable').addEventListener('click', onImageAction);

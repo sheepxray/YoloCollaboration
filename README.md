@@ -15,7 +15,7 @@
   - 管理员可预览、恢复或永久删除回收池照片，也可一次清空回收池。
   - 「清除资源池」只清理尚未领取的照片；「全部放回资源池」会清空全部现有标注框，管理台会明确二次确认。
 - **类别与统计**：管理员可配置类别列表和顺序；按类别统计有效标注的图片数、框数及占比。一张图可同时计入多个已存在的类别。
-- **数据集打包与 Release 发布**：在标注服务器后台生成只包含有效已标定图片的快照包，优先由标注服务器直接用 GitHub CLI 上传并创建 Release；直传失败时保留同一数据包，自动经 frp 文件链路转交发布主机校验并继续发布。软删除、未标定和空框不计入数据集。
+- **数据集打包与三种输出方式**：管理后台并列提供「直传 GitHub」「经 FRP 发布」「打包下载 ZIP」。在标注服务器后台生成只包含有效已标定图片的快照包；直传失败时保留同一数据包并自动经 frp 发布，也可以确认后强制走 FRP，或只打包到服务器供浏览器下载。软删除、未标定和空框不计入数据集。
 - **大列表体验**：管理台「全部照片」由服务端分页和状态筛选，默认每页 50 条，可切换每页数量；统计数字不受当前页影响。
 - **大批量上传**：浏览器按文件数和字节数自动分批上传，后台逐张校验图片内容与大小。
 - **服务监控**：可选的站内监控页和 Cloudflare Workers + D1 独立可用性监控。
@@ -102,7 +102,10 @@ python run_local.py
 2. 标注员登录 →「标注工作台」→ 选择领取数量 → 领取图片 → 画框并保存。
 3. 对误领、质量不佳或需要重做的图片，标注员可将其移入回收池，避免继续出现在私人列表和导出中。
 4. 管理员在「回收池」查看原图、标注框、原领取者和回收操作人，再决定恢复或永久删除。
-5. 管理员点击「打包并发布 Release」，后台生成有效已标定数据的快照并优先从标注服务器直传 GitHub；直传失败会自动切到 frp 备用线路。最终均上传到 GitHub Release，软删除、未标定和回收池照片不在快照内。
+5. 管理员在管理后台的打包区按需选择：
+   - **直传 GitHub**：后台生成有效已标定数据的快照，从标注服务器直传 GitHub；失败时自动切到 frp 备用线路。
+   - **经 FRP 发布**：二次确认后跳过 Windows 直传，固定通过 frp 接收主机发布到 GitHub Release。
+   - **打包下载 ZIP**：二次确认后只在服务器上生成 ZIP，不调用 GitHub；完成后浏览器自动开始下载，也可在保留期内点击「下载 ZIP」再次获取。软删除、未标定和回收池照片不在快照内。
 6. 管理员可配置监控账号提供的只读探针令牌后查看「服务监控」，或仅使用独立的 Cloudflare 状态页。
 
 ## 测试与质量检查
@@ -135,6 +138,7 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 | `test_class_stats.py` | 按类别统计有效已标定图片、框数、占比及回收/重置后的更新 |
 | `test_monitor.py` | 监控凭据哈希、窗口可用性、时间范围聚合、命令执行与异常边界 |
 | `test_release_pipeline.py` | 快照内容、任务并发、传输/校验、发布机接收、重试与失败恢复 |
+| `test_release_modes.py` | 三种打包模式、强制 FRP 路由、确认对应的服务端参数、管理员下载鉴权与下载包保留清理 |
 
 浏览器端还使用 Playwright 在隔离副本中做过实际交互验证，覆盖工作台框选/保存、回收与恢复、永久清理、管理分页、批量上传、按类别统计展示及窄屏布局；这些依赖浏览器的验收脚本不属于本仓库的离线单元回归入口。
 
@@ -168,12 +172,13 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 
 ### 打包文件上传与 GitHub Release
 
-发布链路优先直传，并把“标注数据”和“发布凭据”分开：
+管理后台把三个操作并列展示，服务端用 `mode` 显式区分；只有后两个操作在浏览器弹出二次确认。默认发布链路优先直传，并把“标注数据”和“发布凭据”分开：
 
 1. 标注服务器在磁盘生成已标定数据的 ZIP 与 SHA-256 清单；浏览器只提交任务、轮询进度，不在浏览器内存中同步打包。
 2. `github_direct_enabled=true` 时，标注服务器用专用 `gh.exe` 和受限令牌文件直接校验并上传 GitHub Release。令牌只通过子进程环境变量传递，不进入源码、配置接口、URL、命令行或日志。任务状态显示 `uploading / direct`。
 3. 直传遇到网络、凭据、CLI、超时（默认 600 秒）或上传中断等失败时，记录精简的 `direct_error`，自动把同一 ZIP 经专用 SSH 密钥发送到 frp 主机的接收目录，状态切到 `transferring / frp`。若直传已创建 Release 但资产未完成，frp 端用任务标记识别自己的 Release 并通过 `gh release upload --clobber` 续传；资产补齐后若 Release 仍是草稿，再显式正式发布并复核状态和链接，不创建第二个 Release。
 4. frp 接收端的 `release_receiver.py` 校验清单、ZIP 与 SHA-256 后发布并写回状态，标注站轮询到最终链接。Windows 直传与 frp 回退共用同一幂等发布核心和发布说明标记。
+5. 选择 `mode=frp` 时直接进入第 3 步的 frp 传输，不启动 Windows 直传。选择 `mode=download` 时不需要 GitHub/FRP 凭据：任务完成后状态为 `ready_download`，浏览器自动下载，管理员也可通过鉴权下载接口再次获取；服务端按 `keep_download_packages`（默认保留最近 2 个）清理旧的浏览器下载包，不会上传或删除 GitHub Release。未携带 `mode` 的旧客户端按自动模式兼容：已配置直传时优先直传并回退，否则走 FRP。
 
 标注服务器的 `release_config.json` 示例（实际私钥、指纹与 GitHub 凭据不要提交）：
 
@@ -190,7 +195,8 @@ Get-ChildItem .\test_*.py | ForEach-Object {
   "github_direct_enabled": true,
   "gh_path": "C:/ProgramData/YoloCollaboration/release-transport/gh.exe",
   "github_token_file": "C:/ProgramData/YoloCollaboration/release-transport/github_token",
-  "github_timeout_seconds": 600
+  "github_timeout_seconds": 600,
+  "keep_download_packages": 2
 }
 ```
 

@@ -27,6 +27,7 @@ from flask import (
     jsonify,
     render_template,
     request,
+    send_file,
     send_from_directory,
     session,
 )
@@ -1462,7 +1463,7 @@ def register_routes(app: Flask) -> None:
     @app.get("/api/admin/export_zip")
     @admin_required
     def api_admin_export_zip():
-        return jsonify({"error": "浏览器内存同步导出已停用，请刷新页面后使用“打包并发布 Release”"}), 410
+        return jsonify({"error": "请刷新页面后使用管理后台的“打包下载 ZIP”按钮"}), 410
 
     def public_release_job(job: dict | None) -> dict | None:
         if not job:
@@ -1472,7 +1473,7 @@ def register_routes(app: Flask) -> None:
             "repository", "tag", "asset_name", "progress", "image_count", "box_count",
             "class_count", "size", "sha256", "release_url", "error", "remote_status",
             "remote_attempt", "transfer_attempt", "published_at",
-            "upload_route", "upload_attempt", "direct_error",
+            "upload_route", "upload_attempt", "direct_error", "mode", "completed_at",
         )
         return {key: job.get(key) for key in allowed if key in job}
 
@@ -1490,7 +1491,11 @@ def register_routes(app: Flask) -> None:
     @admin_required
     def api_admin_release_start():
         manager = current_app.extensions["release_manager"]
-        job, error, code = manager.start(g.user["username"])
+        body = request.get_json(silent=True) or {}
+        mode = body.get("mode", "auto") if isinstance(body, dict) else None
+        if not isinstance(mode, str) or mode not in {"auto", "direct", "frp", "download"}:
+            return jsonify({"error": "不支持的打包方式"}), 400
+        job, error, code = manager.start(g.user["username"], mode)
         if not job:
             return jsonify({"error": error}), code
         payload = {"ok": code == 202, "job": public_release_job(job), "config": public_release_config(manager.config)}
@@ -1506,6 +1511,27 @@ def register_routes(app: Flask) -> None:
         if not job:
             return jsonify({"error": "发布任务不存在"}), 404
         return jsonify({"ok": True, "job": public_release_job(job), "config": public_release_config(manager.config)})
+
+    @app.get("/api/admin/releases/<job_id>/download")
+    @admin_required
+    def api_admin_release_download(job_id: str):
+        manager = current_app.extensions["release_manager"]
+        job = manager.get(job_id)
+        if not job or job.get("mode") != "download" or job.get("status") != "ready_download":
+            return jsonify({"error": "下载包不存在或尚未打包完成"}), 404
+        package = Path(str(job.get("package") or ""))
+        try:
+            valid_path = package.resolve().parent == manager.packages_dir.resolve() and package.is_file()
+        except OSError:
+            valid_path = False
+        if not valid_path:
+            return jsonify({"error": "下载包已被清理或文件缺失，请重新打包"}), 404
+        response = send_file(
+            package, mimetype="application/zip", as_attachment=True,
+            download_name=job["asset_name"], conditional=True, max_age=0,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
 
 
 app = create_app()
