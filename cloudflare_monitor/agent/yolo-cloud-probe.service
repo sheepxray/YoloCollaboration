@@ -1,0 +1,23 @@
+[Unit]
+Description=YOLO external availability probe (Cloudflare report)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=yolo-monitor
+Group=yolo-monitor
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -B -s /opt/yolo-cloud-probe/cloud_probe_agent.py --config /etc/yolo-cloud-probe/config.json --log /var/log/yolo-cloud-probe/probe.log
+Restart=always
+RestartSec=5
+TimeoutStopSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/log/yolo-cloud-probe
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#07111c">
+  <meta name="description" content="YOLO-11n 协作标注站外部服务可用性监控，由 Cloudflare Workers 与独立探针提供。">
+  <title>YOLO · 服务可用性监控</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div class="ambient" aria-hidden="true"><span class="glow glow-a"></span><span class="glow glow-b"></span><span class="grid"></span></div>
+
+  <header class="topbar">
+  <a class="brand" href="./" aria-label="YOLO 服务监控首页">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="brand-text"><strong>YOLO<span>·</span>11n</strong><small>SERVICE STATUS</small></span>
+    </a>
+    <div class="edge-badge"><span class="badge-signal" aria-hidden="true"><i></i><i></i><i></i></span><span>Cloudflare 独立观测</span></div>
+  </header>
+
+  <main id="main" class="shell">
+    <section class="hero" id="hero" data-state="loading" aria-labelledby="overallTitle" aria-live="polite">
+      <div class="hero-copy-wrap">
+        <p class="eyebrow"><i></i> LIVE SERVICE HEALTH</p>
+        <div class="status-heading">
+          <span class="status-orb" aria-hidden="true"><i></i></span>
+          <h1 id="overallTitle">正在获取服务状态</h1>
+        </div>
+        <p class="hero-copy" id="overallSubtitle">正在从 Cloudflare 边缘读取最新观测数据…</p>
+        <div class="hero-meta">
+          <span><i class="tiny-dot"></i>每 5 秒自动刷新</span>
+          <span id="lastUpdated">等待首次更新</span>
+        </div>
+      </div>
+      <div class="hero-score" aria-label="当前在线探针数量">
+        <span class="score-kicker">当前在线</span>
+        <div class="score-number"><strong id="onlineCount">—</strong><span>/ <b id="totalCount">—</b></span></div>
+        <span class="score-label">独立观测探针</span>
+      </div>
+      <div class="hero-decoration" aria-hidden="true"><span></span><span></span><span></span></div>
+    </section>
+
+    <div class="notice" id="notice" role="status" hidden>
+      <span class="notice-mark" aria-hidden="true">!</span>
+      <div><strong>实时数据暂时中断</strong><p id="noticeText">正在保留上一次成功获取的状态，并自动重试。</p></div>
+    </div>
+
+    <section class="section" aria-labelledby="probeTitle">
+      <div class="section-head">
+        <div><p class="eyebrow"><i></i> OBSERVATION POINTS</p><h2 id="probeTitle">观测节点</h2></div>
+        <p class="section-lead">三个独立视角，分别验证应用、转发链路与公网入口。</p>
+      </div>
+      <div class="probe-grid" id="probeGrid" aria-live="polite">
+        <div class="probe-skeleton"></div><div class="probe-skeleton"></div><div class="probe-skeleton"></div>
+      </div>
+    </section>
+
+    <section class="history-panel" aria-labelledby="historyTitle">
+      <div class="history-head">
+        <div>
+          <p class="eyebrow"><i></i> AVAILABILITY TIMELINE</p>
+          <h2 id="historyTitle">过去一段时间的可用性</h2>
+          <p class="history-copy">每一格代表一个时间窗口的观测覆盖率；只有全部探针同时在线，整体才计入可用。</p>
+        </div>
+        <div class="range-tabs" id="rangeTabs" role="group" aria-label="选择历史时间范围">
+          <button type="button" data-range="1h">近 1 小时</button>
+          <button type="button" data-range="6h">近 6 小时</button>
+          <button type="button" data-range="24h" class="active" aria-pressed="true">近 24 小时</button>
+          <button type="button" data-range="7d">近 7 天</button>
+          <button type="button" data-range="30d">近 30 天</button>
+        </div>
+      </div>
+
+      <div class="chart-scroll" id="chartScroll">
+        <div class="chart-inner">
+          <div id="overallHistory" class="history-slot"><div class="row-skeleton"></div></div>
+          <div id="probeHistory"></div>
+        </div>
+      </div>
+      <p class="history-error" id="historyError" role="status" hidden>历史区间暂时读取失败，将在稍后自动重试。</p>
+
+      <div class="history-foot">
+        <div class="legend" aria-label="可用性图例">
+          <span><i data-level="online"></i>在线</span>
+          <span><i data-level="partial"></i>部分时间在线</span>
+          <span><i data-level="offline"></i>离线</span>
+          <span><i data-level="nodata"></i>尚未观测</span>
+        </div>
+        <p id="historyFootnote">从首次观测开始统计；缺失的采样按不可用计。</p>
+      </div>
+    </section>
+
+    <footer class="page-foot">
+      <span>YOLO-11n 协作标注站 · 外部监控</span>
+      <span class="foot-sep" aria-hidden="true"></span>
+      <span>托管于 Cloudflare Workers + D1</span>
+    </footer>
+  </main>
+
+  <div class="chart-tip" id="chartTip" role="tooltip" hidden></div>
+  <noscript><div class="noscript">此监控页需要启用 JavaScript 才能显示实时状态。</div></noscript>
+</body>
+</html>

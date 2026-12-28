@@ -1,0 +1,2023 @@
+'use strict';
+
+/* ============================================================
+   YOLO 多人协作标注站
+   账号 / 公共资源池 / 个人未标注池 / 已标定池
+   ============================================================ */
+
+const $ = s => document.querySelector(s);
+const COLORS = ['#ff4d4f', '#1677ff', '#52c41a', '#fa8c16', '#eb2f96', '#13c2c2', '#722ed1', '#a0d911', '#fadb14', '#fa541c'];
+
+const S = {
+  user: null,
+  csrf: '',
+  classes: [],
+  images: [],
+  stats: { pool: 0, my_unlabeled: 0, my_labeled: 0, my_trashed: 0 },
+  filter: 'all',
+  curId: null,
+  boxes: [],
+  sel: -1,
+  version: 0,
+  curStatus: 'unlabeled',
+  activeClass: 0,
+  dirty: false,
+  drag: null,
+  loadToken: 0,
+  saveTimer: null,
+  savingPromise: null,
+  lastTabAt: 0,
+  pendingSwitch: false,
+  claiming: false,
+  deleting: false,
+  polling: false,
+  view: 'workbench',
+  authMode: 'login',
+  admin: null,
+  adminImageFilter: 'all',
+  adminImagePage: 1,
+  adminImagePageSize: 50,
+  adminRequestSeq: 0,
+  adminTrash: [],
+  trashRequestSeq: 0,
+  uploading: false,
+  clearingPool: false,
+  clearingTrash: false,
+  trashPreviewId: null,
+  trashPreviewRequest: 0,
+  monitorStatus: null,
+  monitorStatusAt: 0,
+  monitorStatusSeq: 0,
+  monitorStatusLoading: false,
+  monitorStatusError: '',
+  monitorHistory: null,
+  monitorHistoryRange: '',
+  monitorHistorySeq: 0,
+  monitorHistoryLoading: false,
+  monitorHistoryError: '',
+  monitorLastHistoryAt: 0,
+  monitorRange: '24h',
+  monitorPolling: false
+};
+
+let IMG = new Image();
+let imgReady = false;
+let toastTimer = null;
+
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* ---------- toast ---------- */
+function toast(msg, ms) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), ms || 2600);
+}
+
+/* ---------- API ---------- */
+async function request(url, { method = 'GET', body = undefined } = {}) {
+  const headers = {};
+  const opts = { method, headers, credentials: 'same-origin' };
+  if (!['GET', 'HEAD'].includes(method)) headers['X-CSRF-Token'] = S.csrf;
+  if (body instanceof FormData) {
+    opts.body = body;
+  } else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  let resp;
+  try {
+    resp = await fetch(url, opts);
+  } catch (err) {
+    return { ok: false, status: 0, data: { error: '网络连接失败，请检查网络后重试' } };
+  }
+  let data = null;
+  const text = await resp.text();
+  if (text) {
+    try { data = JSON.parse(text); } catch (err) { data = null; }
+  }
+  if (data === null) data = { error: resp.ok ? '' : '请求失败（' + resp.status + '）' };
+  if (resp.status === 401 && S.user && !url.endsWith('api/login') && !url.endsWith('api/register')) {
+    handleSessionExpired();
+  }
+  return { ok: resp.ok, status: resp.status, data };
+}
+
+/* ---------- auth ---------- */
+function setAuthMode(mode) {
+  S.authMode = mode === 'register' ? 'register' : 'login';
+  const reg = S.authMode === 'register';
+  $('#loginTab').classList.toggle('active', !reg);
+  $('#registerTab').classList.toggle('active', reg);
+  $('#confirmWrap').classList.toggle('hidden', !reg);
+  $('#authConfirm').required = reg;
+  $('#authSubmit').textContent = reg ? '注册并登录' : '登录';
+  $('#authPassword').setAttribute('autocomplete', reg ? 'new-password' : 'current-password');
+  $('#authError').classList.add('hidden');
+}
+
+function showAuth(mode) {
+  clearTimeout(toastTimer);
+  $('#toast').classList.remove('show');
+  $('#appView').classList.add('hidden');
+  $('#authView').classList.remove('hidden');
+  $('#authPassword').value = '';
+  $('#authConfirm').value = '';
+  $('#authError').classList.add('hidden');
+  setAuthMode(mode || 'login');
+  setTimeout(() => { try { $('#authUsername').focus(); } catch (err) {} }, 30);
+}
+
+async function handleAuthSubmit(ev) {
+  ev.preventDefault();
+  const reg = S.authMode === 'register';
+  const username = $('#authUsername').value.trim();
+  const password = $('#authPassword').value;
+  const confirm = $('#authConfirm').value;
+  const errEl = $('#authError');
+  const showErr = msg => { errEl.textContent = msg; errEl.classList.remove('hidden'); };
+  if (!username) return showErr('请输入用户名');
+  if (password.length < 6) return showErr('密码长度需为 6–128 位');
+  if (reg && password !== confirm) return showErr('两次输入的密码不一致');
+  const btn = $('#authSubmit');
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = reg ? '正在注册…' : '正在登录…';
+  const res = await request(reg ? 'api/register' : 'api/login', { method: 'POST', body: { username, password } });
+  btn.disabled = false;
+  btn.textContent = oldText;
+  if (!res.ok) return showErr(res.data.error || '操作失败，请重试');
+  S.csrf = res.data.csrf;
+  S.user = res.data.user;
+  $('#authPassword').value = '';
+  $('#authConfirm').value = '';
+  await enterApp();
+}
+
+function resetSessionState() {
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  S.loadToken++;
+  S.user = null;
+  S.csrf = '';
+  S.images = [];
+  S.curId = null;
+  S.boxes = [];
+  S.sel = -1;
+  S.dirty = false;
+  S.savingPromise = null;
+  S.drag = null;
+  S.pendingSwitch = false;
+  S.claiming = false;
+  S.admin = null;
+  S.adminImageFilter = 'all';
+  S.adminImagePage = 1;
+  S.adminImagePageSize = 50;
+  S.adminRequestSeq++;
+  S.adminTrash = [];
+  S.trashRequestSeq++;
+  S.uploading = false;
+  S.clearingPool = false;
+  S.clearingTrash = false;
+  S.trashPreviewId = null;
+  S.trashPreviewRequest++;
+  S.trashPreviewTrigger = null;
+  S.monitorStatus = null;
+  S.monitorStatusAt = 0;
+  S.monitorStatusSeq++;
+  S.monitorStatusLoading = false;
+  S.monitorStatusError = '';
+  S.monitorHistory = null;
+  S.monitorHistoryRange = '';
+  S.monitorHistorySeq++;
+  S.monitorHistoryLoading = false;
+  S.monitorHistoryError = '';
+  S.monitorLastHistoryAt = 0;
+  S.monitorRange = '24h';
+  S.monitorPolling = false;
+  $('#trashPreviewModal').classList.add('hidden');
+  document.body.classList.remove('modal-open');
+  imgReady = false;
+}
+
+function handleSessionExpired() {
+  resetSessionState();
+  toast('登录已过期，请重新登录', 3200);
+  showAuth('login');
+}
+
+async function logout() {
+  if (!S.user) return;
+  await flushSave();
+  await request('api/logout', { method: 'POST' });
+  resetSessionState();
+  showAuth('login');
+}
+
+async function enterApp() {
+  const isAdmin = S.user.role === 'admin';
+  $('#userName').textContent = S.user.username;
+  const chip = $('#userRole');
+  chip.textContent = isAdmin ? '管理员' : '标注员';
+  chip.className = 'role-chip' + (isAdmin ? ' admin' : '');
+  $('#adminTab').classList.toggle('hidden', !isAdmin);
+  $('#trashTab').classList.toggle('hidden', !isAdmin);
+  $('#authView').classList.add('hidden');
+  $('#appView').classList.remove('hidden');
+  S.curId = null;
+  S.boxes = [];
+  S.dirty = false;
+  imgReady = false;
+  S.view = 'workbench';
+  await showView('workbench');
+}
+
+/* ---------- top navigation ---------- */
+async function showView(view) {
+  if ((view === 'admin' || view === 'trash') && (!S.user || S.user.role !== 'admin')) return;
+  S.view = ['admin', 'trash', 'monitor'].includes(view) ? view : 'workbench';
+  $('#workbenchView').classList.toggle('hidden', S.view !== 'workbench');
+  $('#adminView').classList.toggle('hidden', S.view !== 'admin');
+  $('#trashView').classList.toggle('hidden', S.view !== 'trash');
+  $('#monitorView').classList.toggle('hidden', S.view !== 'monitor');
+  $('#workbenchTab').classList.toggle('active', S.view === 'workbench');
+  $('#adminTab').classList.toggle('active', S.view === 'admin');
+  $('#trashTab').classList.toggle('active', S.view === 'trash');
+  $('#monitorTab').classList.toggle('active', S.view === 'monitor');
+  if (S.view === 'admin') {
+    await loadAdmin();
+  } else if (S.view === 'trash') {
+    await Promise.all([loadAdmin(), loadTrash()]);
+  } else if (S.view === 'monitor') {
+    await refreshMonitor(false);
+  } else {
+    await loadAnnotationState({ selectFirst: !S.curId });
+  }
+}
+
+/* ---------- workbench state ---------- */
+function updateStats(stats) {
+  if (!stats) return;
+  S.stats = { pool: stats.pool || 0, my_unlabeled: stats.my_unlabeled || 0, my_labeled: stats.my_labeled || 0, my_trashed: stats.my_trashed || 0 };
+  $('#statPool').textContent = S.stats.pool;
+  $('#statUnlabeled').textContent = S.stats.my_unlabeled;
+  $('#statLabeled').textContent = S.stats.my_labeled;
+}
+
+function updateImageMeta(img) {
+  if (!img) return;
+  const idx = S.images.findIndex(x => x.id === img.id);
+  if (idx >= 0) S.images[idx] = Object.assign({}, S.images[idx], img);
+}
+
+async function loadAnnotationState({ selectFirst = false } = {}) {
+  const res = await request('api/state');
+  if (!res.ok) {
+    if (res.status !== 401) toast(res.data.error || '加载数据失败');
+    return false;
+  }
+  const data = res.data;
+  S.classes = data.classes || [];
+  S.images = data.images || [];
+  updateStats(data.stats);
+  if (S.activeClass >= S.classes.length) S.activeClass = 0;
+  renderClassBar();
+  renderImageList();
+  if (S.curId && !S.images.some(x => x.id === S.curId)) clearCurrent();
+  if (!S.curId && selectFirst && S.images.length) {
+    await selectImage(S.images[0].id, { skipFlush: true });
+  } else {
+    updateEditorHeader();
+    renderBoxList();
+    render();
+  }
+  return true;
+}
+
+/* ---------- classes ---------- */
+function renderClassBar() {
+  if (S.activeClass >= S.classes.length) S.activeClass = 0;
+  const bar = $('#classBar');
+  bar.innerHTML = '';
+  S.classes.forEach((name, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cls-btn' + (i === S.activeClass ? ' active' : '');
+    b.innerHTML = '<i style="background:' + COLORS[i % COLORS.length] + '"></i><span class="num">' + (i + 1) + '</span><span>' + esc(name) + '</span>';
+    b.onclick = () => { S.activeClass = i; renderClassBar(); };
+    bar.appendChild(b);
+  });
+  if (!S.classes.length) bar.innerHTML = '<div class="box-empty">请管理员先配置标注类别</div>';
+}
+
+/* ---------- image list ---------- */
+function effectiveBoxCount(im) {
+  if (im.id === S.curId && S.dirty) return S.boxes.length;
+  return im.box_count || 0;
+}
+
+function effectiveLabeled(im) {
+  if (im.id === S.curId && S.dirty) return S.boxes.length > 0;
+  return !!im.labeled;
+}
+
+function renderImageList() {
+  const list = $('#imgList');
+  list.innerHTML = '';
+  const arr = S.images.filter(im => {
+    if (S.filter === 'all') return true;
+    return S.filter === 'labeled' ? effectiveLabeled(im) : !effectiveLabeled(im);
+  });
+  for (const im of arr) {
+    const n = effectiveBoxCount(im);
+    const labeled = effectiveLabeled(im);
+    const el = document.createElement('div');
+    el.className = 'img-item' + (im.id === S.curId ? ' active' : '');
+    el.innerHTML = '<img src="image/' + encodeURIComponent(im.name) + '" loading="lazy" alt="">' +
+      '<div class="meta"><div class="nm" title="' + esc(im.name) + '">' + esc(im.name) + '</div>' +
+      '<div class="st ' + (labeled ? 'ok' : 'bad') + '">' + (labeled ? '已标定 · ' + n + ' 框' : '未标注') + '</div></div>';
+    el.onclick = () => { selectImage(im.id); };
+    list.appendChild(el);
+  }
+  if (!arr.length) {
+    const msg = S.images.length
+      ? '当前筛选条件下没有图片'
+      : '你的图片池还是空的。<br>点击上方「随机获取」领取照片。';
+    list.innerHTML = '<div class="empty-list">' + msg + '</div>';
+  }
+  $('#listTotal').textContent = S.images.length ? '共 ' + S.images.length + ' 张' : '';
+}
+
+/* ---------- editor header ---------- */
+function updateEditorHeader() {
+  const im = S.images.find(x => x.id === S.curId);
+  const nameEl = $('#curName');
+  const badge = $('#curStatus');
+  if (!im) {
+    nameEl.textContent = '尚未选择图片';
+    badge.classList.add('hidden');
+    return;
+  }
+  nameEl.textContent = im.name;
+  nameEl.title = im.name;
+  const n = S.boxes.length;
+  badge.classList.remove('hidden');
+  badge.className = 'st ' + (n > 0 ? 'ok' : 'bad');
+  badge.textContent = n > 0 ? '已标定 · ' + n + ' 框' : '未标注';
+}
+
+function setSaveState(text, cls) {
+  const el = $('#saveState');
+  el.textContent = text;
+  el.className = 'save-state' + (cls ? ' ' + cls : '');
+}
+
+/* ---------- canvas ---------- */
+const canvas = $('#canvas');
+const ctx = canvas.getContext('2d');
+
+function layoutCanvas() {
+  const wrap = $('#canvasWrap');
+  const maxW = Math.max(200, wrap.clientWidth - 20);
+  const maxH = Math.max(220, wrap.clientHeight - 20);
+  const nw = IMG.naturalWidth || 640, nh = IMG.naturalHeight || 480;
+  const scale = Math.min(maxW / nw, maxH / nh);
+  canvas.width = Math.max(50, Math.round(nw * scale));
+  canvas.height = Math.max(50, Math.round(nh * scale));
+}
+
+function render() {
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const hint = $('#emptyHint');
+  if (!S.curId || !imgReady) {
+    hint.style.display = 'flex';
+    const strong = hint.querySelector('strong');
+    const span = hint.querySelector('span');
+    if (S.curId) {
+      strong.textContent = '图片加载中…';
+      span.textContent = '正在读取照片，请稍候';
+    } else {
+      strong.textContent = '还没有可标注的图片';
+      span.textContent = '点击上方「随机获取」从公共资源池领取照片';
+    }
+    return;
+  }
+  hint.style.display = 'none';
+  ctx.drawImage(IMG, 0, 0, W, H);
+
+  for (let i = 0; i < S.boxes.length; i++) {
+    const b = S.boxes[i];
+    const x = (b.cx - b.w / 2) * W, y = (b.cy - b.h / 2) * H, w = b.w * W, h = b.h * H;
+    const col = COLORS[b.cls % COLORS.length];
+    ctx.lineWidth = i === S.sel ? 3 : 2;
+    ctx.strokeStyle = col;
+    ctx.strokeRect(x, y, w, h);
+    const name = S.classes[b.cls] !== undefined ? S.classes[b.cls] : 'class ' + b.cls;
+    ctx.font = '13px sans-serif';
+    const tw = ctx.measureText(name).width + 8;
+    ctx.fillStyle = col;
+    ctx.fillRect(x, Math.max(0, y - 18), tw, 18);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(name, x + 4, Math.max(13, y - 5));
+    if (i === S.sel) {
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.fillRect(x + w - 7, y + h - 7, 14, 14);
+      ctx.strokeRect(x + w - 7, y + h - 7, 14, 14);
+    }
+  }
+  if (S.drag && S.drag.mode === 'new') {
+    const d = S.drag;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0));
+    ctx.setLineDash([]);
+  }
+}
+
+function ptr(e) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * canvas.width / r.width,
+    y: (e.clientY - r.top) * canvas.height / r.height
+  };
+}
+
+function hitBox(x, y) {
+  const W = canvas.width, H = canvas.height;
+  for (let i = S.boxes.length - 1; i >= 0; i--) {
+    const b = S.boxes[i];
+    const x1 = (b.cx - b.w / 2) * W, y1 = (b.cy - b.h / 2) * H;
+    const x2 = (b.cx + b.w / 2) * W, y2 = (b.cy + b.h / 2) * H;
+    if (x >= x1 && x <= x2 && y >= y1 && y <= y2) return i;
+  }
+  return -1;
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (S.view !== 'workbench' || !S.curId || !imgReady || S.pendingSwitch || e.button !== 0) return;
+  canvas.setPointerCapture(e.pointerId);
+  const p = ptr(e), W = canvas.width, H = canvas.height;
+  if (S.sel >= 0 && S.sel < S.boxes.length) {
+    const b = S.boxes[S.sel];
+    const hx = (b.cx + b.w / 2) * W, hy = (b.cy + b.h / 2) * H;
+    if (Math.abs(p.x - hx) < 11 && Math.abs(p.y - hy) < 11) {
+      S.drag = { mode: 'resize', i: S.sel, b: Object.assign({}, b) };
+      return;
+    }
+  }
+  const i = hitBox(p.x, p.y);
+  if (i >= 0) {
+    S.sel = i;
+    S.drag = { mode: 'move', i, ox: p.x, oy: p.y, b: Object.assign({}, S.boxes[i]) };
+    renderBoxList();
+    render();
+    return;
+  }
+  S.sel = -1;
+  S.drag = { mode: 'new', x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+  renderBoxList();
+  render();
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (!S.drag) return;
+  const p = ptr(e), W = canvas.width, H = canvas.height, d = S.drag;
+  if (d.mode === 'new') {
+    d.x1 = p.x; d.y1 = p.y;
+    render();
+    return;
+  }
+  if (d.mode === 'move') {
+    const dx = (p.x - d.ox) / W, dy = (p.y - d.oy) / H;
+    let left = d.b.cx - d.b.w / 2 + dx, top = d.b.cy - d.b.h / 2 + dy;
+    left = clamp(left, 0, 1 - d.b.w);
+    top = clamp(top, 0, 1 - d.b.h);
+    S.boxes[d.i] = { cls: d.b.cls, cx: left + d.b.w / 2, cy: top + d.b.h / 2, w: d.b.w, h: d.b.h };
+    render();
+    return;
+  }
+  if (d.mode === 'resize') {
+    const left = d.b.cx - d.b.w / 2, top = d.b.cy - d.b.h / 2;
+    const right = clamp(p.x / W, left + 0.005, 1), bottom = clamp(p.y / H, top + 0.005, 1);
+    S.boxes[d.i] = { cls: d.b.cls, cx: (left + right) / 2, cy: (top + bottom) / 2, w: right - left, h: bottom - top };
+    render();
+  }
+});
+
+canvas.addEventListener('pointerup', () => {
+  if (!S.drag) return;
+  const d = S.drag;
+  S.drag = null;
+  if (d.mode === 'new') {
+    const W = canvas.width, H = canvas.height;
+    const x1 = Math.min(d.x0, d.x1), x2 = Math.max(d.x0, d.x1), y1 = Math.min(d.y0, d.y1), y2 = Math.max(d.y0, d.y1);
+    if (x2 - x1 >= 6 && y2 - y1 >= 6) {
+      S.boxes.push({
+        cls: S.activeClass,
+        cx: (x1 + x2) / 2 / W,
+        cy: (y1 + y2) / 2 / H,
+        w: (x2 - x1) / W,
+        h: (y2 - y1) / H
+      });
+      S.sel = S.boxes.length - 1;
+      markDirty();
+      renderBoxList();
+    }
+  } else {
+    markDirty();
+  }
+  render();
+});
+
+canvas.addEventListener('pointercancel', () => {
+  if (S.drag && S.drag.mode !== 'new') markDirty();
+  S.drag = null;
+  render();
+});
+
+/* ---------- box list ---------- */
+function renderBoxList() {
+  const list = $('#boxList');
+  list.innerHTML = '';
+  $('#boxCount').textContent = S.curId ? '(' + S.boxes.length + ')' : '';
+  if (!S.curId) return;
+  S.boxes.forEach((b, i) => {
+    const row = document.createElement('div');
+    row.className = 'box-row' + (i === S.sel ? ' sel' : '');
+    const opts = S.classes.map((c, ci) => '<option value="' + ci + '"' + (ci === b.cls ? ' selected' : '') + '>' + ci + ' · ' + esc(c) + '</option>').join('');
+    row.innerHTML = '<span class="dot" style="background:' + COLORS[b.cls % COLORS.length] + '"></span>' +
+      '<select aria-label="框类别">' + opts + '</select>' +
+      '<span class="dims">' + (b.w * 100).toFixed(1) + '×' + (b.h * 100).toFixed(1) + '%</span>' +
+      '<button class="del" type="button" title="删除">✕</button>';
+    row.querySelector('select').onchange = ev => {
+      S.boxes[i].cls = parseInt(ev.target.value, 10);
+      markDirty();
+      render();
+      renderBoxList();
+    };
+    row.querySelector('.del').onclick = ev => {
+      ev.stopPropagation();
+      S.boxes.splice(i, 1);
+      if (S.sel === i) S.sel = -1;
+      else if (S.sel > i) S.sel--;
+      markDirty();
+      render();
+      renderBoxList();
+    };
+    row.onclick = ev => {
+      if (ev.target.tagName === 'SELECT' || ev.target.tagName === 'BUTTON') return;
+      S.sel = i;
+      render();
+      renderBoxList();
+    };
+    list.appendChild(row);
+  });
+  if (!S.boxes.length) {
+    list.innerHTML = '<div class="box-empty">还没有框。在图片上拖拽即可画框；标记完成前框数为 0，会显示红色「未标注」。</div>';
+  }
+}
+
+/* ---------- save loop ---------- */
+function canonical(boxes) {
+  return JSON.stringify(boxes.map(b => ({ cls: Number(b.cls), cx: Number(b.cx), cy: Number(b.cy), w: Number(b.w), h: Number(b.h) })));
+}
+
+function scheduleSave(delay) {
+  clearTimeout(S.saveTimer);
+  S.saveTimer = setTimeout(() => {
+    S.saveTimer = null;
+    performSave();
+  }, delay === undefined ? 650 : delay);
+}
+
+function markDirty() {
+  if (!S.curId) return;
+  S.dirty = true;
+  setSaveState('未保存…');
+  updateEditorHeader();
+  renderImageList();
+  scheduleSave();
+}
+
+function performSave() {
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  if (S.savingPromise) return S.savingPromise;
+  if (!S.curId || !S.dirty) return Promise.resolve(true);
+  S.savingPromise = (async () => {
+    let ok = true;
+    try {
+      while (S.dirty && S.curId) {
+        const id = S.curId;
+        const version = S.version;
+        const sent = canonical(S.boxes);
+        const boxes = JSON.parse(sent);
+        setSaveState('保存中…');
+        const res = await request('api/images/' + id + '/boxes', { method: 'POST', body: { boxes, version } });
+        if (S.curId !== id) { ok = false; break; }
+        if (res.status === 409) {
+          const img = res.data.image;
+          if (img) {
+            S.boxes = img.boxes || [];
+            S.version = img.version;
+            S.curStatus = img.status;
+            S.dirty = false;
+            S.sel = -1;
+            updateImageMeta(img);
+            setSaveState('已载入最新版本');
+            updateEditorHeader();
+            renderBoxList();
+            renderImageList();
+            render();
+            toast(res.data.error || '这张图片已在其他窗口被更新，已载入最新版本', 4500);
+          }
+          ok = false;
+          break;
+        }
+        if (!res.ok) {
+          if (res.status === 403 || res.status === 404) {
+            S.dirty = false;
+            setSaveState('图片归属已变化', 'error');
+            toast('这张图片已不属于你的图片池，正在刷新…', 3500);
+            loadAnnotationState({ selectFirst: true });
+          } else {
+            setSaveState('保存失败，将自动重试', 'error');
+            toast(res.data.error || '保存失败，请检查网络', 3000);
+            if (S.curId === id) {
+              clearTimeout(S.saveTimer);
+              S.saveTimer = setTimeout(() => { S.saveTimer = null; performSave(); }, 3000);
+            }
+          }
+          ok = false;
+          break;
+        }
+        const img = res.data.image;
+        const stillSame = S.curId === id && canonical(S.boxes) === sent;
+        const before = S.images.find(x => x.id === id);
+        const wasLabeled = !!(before && before.labeled);
+        updateImageMeta(img);
+        if (wasLabeled !== !!img.labeled) {
+          const delta = img.labeled ? 1 : -1;
+          updateStats({
+            pool: S.stats.pool,
+            my_unlabeled: S.stats.my_unlabeled - delta,
+            my_labeled: S.stats.my_labeled + delta
+          });
+        }
+        if (stillSame) {
+          S.boxes = img.boxes || [];
+          S.version = img.version;
+          S.curStatus = img.status;
+          S.dirty = false;
+          if (S.sel >= S.boxes.length) S.sel = -1;
+          setSaveState('已保存 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }), 'ok');
+        } else {
+          S.version = img.version;
+          S.dirty = true;
+        }
+        updateEditorHeader();
+        renderBoxList();
+        renderImageList();
+        render();
+        ok = true;
+        if (stillSame) break;
+      }
+    } finally {
+      S.savingPromise = null;
+      if (S.dirty && S.curId && !S.saveTimer) scheduleSave(90);
+    }
+    return ok;
+  })();
+  return S.savingPromise;
+}
+
+async function flushSave() {
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  if (S.savingPromise) {
+    const ok = await S.savingPromise;
+    if (!ok) return false;
+  }
+  if (!S.dirty) return true;
+  return await performSave();
+}
+
+/* ---------- select / load image ---------- */
+async function loadCurrentImage(id, name, token) {
+  return new Promise(resolve => {
+    const im = new Image();
+    im.onload = () => {
+      if (token !== S.loadToken || S.curId !== id) { resolve(); return; }
+      IMG = im;
+      imgReady = true;
+      layoutCanvas();
+      updateEditorHeader();
+      render();
+      resolve();
+    };
+    im.onerror = () => {
+      if (token === S.loadToken && S.curId === id) {
+        imgReady = false;
+        setSaveState('图片加载失败', 'error');
+        render();
+      }
+      resolve();
+    };
+    im.src = 'image/' + encodeURIComponent(name) + '?t=' + Date.now();
+  });
+}
+
+async function selectImage(id, { skipFlush = false, force = false } = {}) {
+  if (!S.user) return false;
+  if (!id) { clearCurrent(); return true; }
+  if (!force && S.curId === id) return true;
+  if (!skipFlush) {
+    const ok = await flushSave();
+    if (!ok) return false;
+  }
+  const im = S.images.find(x => x.id === id);
+  if (!im) return false;
+  const token = ++S.loadToken;
+  S.curId = id;
+  S.sel = -1;
+  S.dirty = false;
+  S.drag = null;
+  S.boxes = [];
+  S.version = im.version || 0;
+  S.curStatus = im.status;
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  imgReady = false;
+  setSaveState('加载中…');
+  updateEditorHeader();
+  renderBoxList();
+  renderImageList();
+  render();
+  const res = await request('api/images/' + id);
+  if (token !== S.loadToken || S.curId !== id) return false;
+  if (!res.ok) {
+    setSaveState('加载失败', 'error');
+    toast(res.data.error || '加载图片信息失败');
+    if (res.status === 403 || res.status === 404) await loadAnnotationState({ selectFirst: true });
+    return false;
+  }
+  const img = res.data.image;
+  if (!img || img.owner_id !== S.user.id) {
+    toast('这张图片已不在你的图片池中');
+    await loadAnnotationState({ selectFirst: true });
+    return false;
+  }
+  S.boxes = img.boxes || [];
+  S.version = img.version;
+  S.curStatus = img.status;
+  S.sel = -1;
+  if (img.status === 'trashed') {
+    S.dirty = false;
+    setSaveState('已移至回收池');
+    updateEditorHeader();
+    renderBoxList();
+    render();
+    if (S.view === 'workbench') {
+      const st = await request('api/state');
+      if (st.ok && token === S.loadToken && S.curId === id) {
+        S.images = st.data.images || [];
+        updateStats(st.data.stats);
+        clearCurrent();
+        renderImageList();
+        if (S.images.length) await selectImage(S.images[0].id, { skipFlush: true });
+      }
+    }
+    return;
+  }
+  S.dirty = false;
+  updateImageMeta(img);
+  updateEditorHeader();
+  renderBoxList();
+  renderImageList();
+  render();
+  await loadCurrentImage(id, img.name, token);
+  if (token !== S.loadToken || S.curId !== id) return false;
+  S.dirty = false;
+  setSaveState('已加载', '');
+  return true;
+}
+
+function clearCurrent() {
+  S.loadToken++;
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  S.curId = null;
+  S.boxes = [];
+  S.sel = -1;
+  S.dirty = false;
+  S.version = 0;
+  S.curStatus = '';
+  S.drag = null;
+  imgReady = false;
+  updateEditorHeader();
+  renderBoxList();
+  renderImageList();
+  render();
+}
+
+/* ---------- claim / release ---------- */
+async function claimImages() {
+  if (S.claiming || !S.user) return;
+  const raw = $('#claimCount').value.trim();
+  const count = Number(raw);
+  if (!Number.isInteger(count) || count < 1 || count > 500) {
+    toast('请输入 1–500 的整数');
+    return;
+  }
+  S.claiming = true;
+  const btn = $('#claimBtn');
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = '领取中…';
+  try {
+    const ok = await flushSave();
+    if (!ok) return;
+    const res = await request('api/claim', { method: 'POST', body: { count } });
+    if (!res.ok) { toast(res.data.error || '领取失败'); return; }
+    const d = res.data;
+    updateStats(d.stats);
+    const incoming = d.images || [];
+    for (let i = incoming.length - 1; i >= 0; i--) {
+      const im = incoming[i];
+      if (!S.images.some(x => x.id === im.id)) S.images.unshift(im);
+    }
+    renderImageList();
+    if (!d.claimed) { toast('公共资源池暂时没有可领取的图片'); return; }
+    toast(d.claimed < count ? ('资源池只剩 ' + d.claimed + ' 张，已全部领取') : ('成功领取 ' + d.claimed + ' 张图片，开始标注吧'), 2800);
+    if (incoming.length) await selectImage(incoming[0].id, { skipFlush: true });
+  } finally {
+    S.claiming = false;
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
+async function releaseCurrent() {
+  if (!S.curId || !S.user) return;
+  const id = S.curId;
+  const im = S.images.find(x => x.id === id);
+  if (!confirm('把「' + (im ? im.name : '当前图片') + '」放回公共资源池？\n未完成的标注会被清空，其他人之后可以领取这张图。')) return;
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  if (S.savingPromise) await S.savingPromise;
+  if (S.curId !== id) return;
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  S.dirty = false;
+  const res = await request('api/images/' + id + '/release', { method: 'POST' });
+  if (!res.ok) {
+    toast(res.data.error || '放回失败，请重试');
+    if (res.status === 403 || res.status === 404) await loadAnnotationState({ selectFirst: true });
+    return;
+  }
+  S.images = S.images.filter(x => x.id !== id);
+  updateStats(res.data.stats);
+  clearCurrent();
+  toast('已放回公共资源池');
+  if (S.images.length) {
+    const first = S.images.find(x => x.status === 'unlabeled') || S.images[0];
+    await selectImage(first.id, { skipFlush: true });
+  }
+}
+
+async function moveCurrentToTrash() {
+  if (!S.curId || !S.user || S.deleting || S.pendingSwitch) return;
+  const id = S.curId;
+  const im = S.images.find(x => x.id === id);
+  if (!im || !confirm('将「' + im.name + '」移入回收池？\n原图、标注框和归属记录都会保留。管理员可在管理后台恢复到你的图片池；若已标定也会重新计入导出。')) return;
+  S.deleting = true;
+  const btn = $('#trashBtn');
+  btn.disabled = true;
+  try {
+    const ok = await flushSave();
+    if (!ok || S.curId !== id) return;
+    S.dirty = false;
+    clearTimeout(S.saveTimer);
+    S.saveTimer = null;
+    const res = await request('api/images/' + id + '/trash', { method: 'POST', body: { version: S.version } });
+    if (res.status === 409) {
+      toast(res.data.error || '图片状态已变化，请重试');
+      await loadAnnotationState({ selectFirst: true });
+      return;
+    }
+    if (!res.ok) { toast(res.data.error || '移入回收池失败，请重试'); return; }
+    updateStats(res.data.stats);
+    S.images = S.images.filter(x => x.id !== id);
+    if (S.curId === id) clearCurrent();
+    toast('已移入回收池，可由管理员恢复');
+    if (S.images.length) {
+      const first = S.images.find(x => x.status === 'unlabeled') || S.images[0];
+      await selectImage(first.id, { skipFlush: true });
+    }
+  } finally {
+    S.deleting = false;
+    btn.disabled = false;
+  }
+}
+
+/* ---------- Tab Tab ---------- */
+function isEditableTarget(el) {
+  if (!el) return false;
+  return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable;
+}
+
+async function advanceByTab() {
+  if (S.pendingSwitch || !S.curId) return;
+  S.pendingSwitch = true;
+  try {
+    const idx = S.images.findIndex(x => x.id === S.curId);
+    const next = idx >= 0 && S.images.length > 1 ? S.images[(idx + 1) % S.images.length] : null;
+    const ok = await flushSave();
+    if (!ok) return;
+    if (!next) {
+      toast(S.images.length === 0 ? '没有可切换的图片' : '只有这一张图片，已为你保存');
+      return;
+    }
+    const moved = await selectImage(next.id, { skipFlush: true });
+    if (!moved) toast('切换失败，请重试');
+  } finally {
+    S.pendingSwitch = false;
+  }
+}
+
+/* ---------- admin ---------- */
+async function loadAdmin() {
+  const seq = ++S.adminRequestSeq;
+  const params = new URLSearchParams({
+    page: String(S.adminImagePage),
+    page_size: String(S.adminImagePageSize)
+  });
+  if (S.adminImageFilter !== 'all') params.set('status', S.adminImageFilter);
+  const res = await request('api/admin/overview?' + params.toString());
+  if (seq !== S.adminRequestSeq) return false;
+  if (!res.ok) {
+    if (res.status === 403) { toast('需要管理员权限'); return false; }
+    if (res.status !== 401) toast(res.data.error || '加载管理数据失败');
+    return false;
+  }
+  S.admin = res.data;
+  S.adminImagePage = res.data.pagination.page;
+  renderAdmin();
+  return true;
+}
+
+function renderAdmin() {
+  const d = S.admin;
+  if (!d) return;
+  $('#admPool').textContent = d.stats.pool;
+  $('#admUnlabeled').textContent = d.stats.unlabeled;
+  $('#admLabeled').textContent = d.stats.labeled;
+  $('#admTrashed').textContent = d.stats.trashed;
+  $('#admTotal').textContent = d.stats.total;
+  $('#admAnnotators').textContent = d.stats.annotators;
+  $('#admUsers').textContent = d.stats.users;
+  const classInput = $('#classInput');
+  if (document.activeElement !== classInput) classInput.value = (d.classes || []).join(', ');
+  $('#dropHint').textContent = '单次最多 ' + (d.max_upload_files || 300) + ' 张 · 单批不超过 ' + d.max_upload_mb + ' MB · 超出自动分批，上传后全部进入公共资源池';
+  const clearBtn = $('#clearPoolBtn');
+  clearBtn.disabled = S.clearingPool || !d.stats.pool;
+  clearBtn.title = d.stats.pool ? '永久删除资源池中尚未领取的照片' : '资源池目前没有待领取的照片';
+  $('#trashNavCount').textContent = d.stats.trashed;
+  renderClassStats(d);
+  renderUsersTable();
+  renderAdminImages();
+}
+
+function renderClassStats(d) {
+  const host = $('#classStats');
+  const stats = Array.isArray(d.class_stats) ? d.class_stats : [];
+  if (!stats.length) {
+    host.innerHTML = '<span class="muted small">暂无类别统计</span>';
+    return;
+  }
+  const labeled = Number(d.stats.labeled) || 0;
+  host.innerHTML = stats.map(c => {
+    const images = Number(c.image_count) || 0;
+    const boxes = Number(c.box_count) || 0;
+    const percent = labeled && images ? (images * 100 / labeled).toFixed(1) + '%' : '0%';
+    const color = COLORS[(Number(c.class_index) || 0) % COLORS.length];
+    return '<div class="class-stat" style="--class-color:' + color + '">' +
+      '<div class="class-stat-name"><i></i><span title="' + esc(c.class_name) + '">' + esc(c.class_name) + '</span></div>' +
+      '<div class="class-stat-value"><strong>' + images + '</strong><span>张有效标注图片</span></div>' +
+      '<div class="class-stat-meta">' + boxes + ' 个框 · 占已标定 ' + percent + '</div>' +
+      '</div>';
+  }).join('');
+}
+
+function renderUsersTable() {
+  const tbody = $('#usersTable');
+  const users = (S.admin && S.admin.users) || [];
+  if (!users.length) { tbody.innerHTML = '<tr class="empty-row"><td colspan="8">暂无账号</td></tr>'; return; }
+  tbody.innerHTML = users.map(u => {
+    const role = u.role === 'admin' ? '管理员' : '标注员';
+    const status = '<span class="st ' + (u.is_active ? 'ok' : 'idle') + '">' + (u.is_active ? '启用' : '已停用') + '</span>';
+    const isSelf = u.id === S.user.id;
+    const toggleLabel = u.is_active ? '停用' : '启用';
+    const toggle = isSelf && u.is_active
+      ? '<button class="btn ghost small" type="button" disabled title="不能停用当前登录账号">当前账号</button>'
+      : '<button class="btn ' + (u.is_active ? 'danger' : 'ghost') + ' small" type="button" data-user-action="toggle" data-id="' + u.id + '" data-active="' + (u.is_active ? '0' : '1') + '">' + toggleLabel + '</button>';
+    return '<tr>' +
+      '<td>' + u.id + '</td>' +
+      '<td><strong>' + esc(u.username) + '</strong></td>' +
+      '<td>' + role + '</td>' +
+      '<td>' + status + '</td>' +
+      '<td>' + u.unlabeled + '</td>' +
+      '<td>' + u.labeled + '</td>' +
+      '<td class="muted">' + esc(formatTime(u.created_at)) + '</td>' +
+      '<td><div class="row-actions">' + toggle +
+      '<button class="btn ghost small" type="button" data-user-action="password" data-id="' + u.id + '">改密码</button>' +
+      '</div></td></tr>';
+  }).join('');
+}
+
+function formatTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('zh-CN', { hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function statusBadgeHtml(status, count) {
+  if (status === 'pool') return '<span class="st idle">资源池 · 未标注</span>';
+  if (status === 'unlabeled') return '<span class="st bad">个人未标注 · 0 框</span>';
+  return '<span class="st ok">已标定 · ' + count + ' 框</span>';
+}
+
+function renderAdminImages() {
+  const tbody = $('#adminImagesTable');
+  if (!S.admin) return;
+  const rows = S.admin.images || [];
+  if (!rows.length) {
+    const message = S.admin.stats.total === 0 ? '还没有上传任何照片' : '当前筛选条件下没有照片';
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="7">' + message + '</td></tr>';
+  } else tbody.innerHTML = rows.map(im => {
+    const inTrash = im.status === 'trashed';
+    const status = inTrash
+      ? '<span class="st saving" title="原图和标注仍保留">回收池 · 待处理</span>'
+      : statusBadgeHtml(im.status, im.box_count);
+    const account = inTrash
+      ? '<div>' + esc(im.trashed_owner_username || '未知账号') + ' <span class="muted small">（原领取者）</span></div>'
+      : (im.owner_username ? esc(im.owner_username) : '<span class="muted">—</span>');
+    const details = inTrash
+      ? '<div class="muted small">移入：' + esc(formatTime(im.trashed_at)) + ' · ' + esc(im.trashed_by_username || '管理员') + '</div>'
+      : '';
+    const actions = inTrash
+      ? '<div class="row-actions"><button class="btn ghost small" type="button" data-image-action="restore" data-id="' + im.id + '">恢复</button>' +
+        '<button class="btn danger small" type="button" data-image-action="purge" data-id="' + im.id + '">永久删除</button></div>'
+      : ['unlabeled', 'labeled'].includes(im.status)
+        ? '<button class="btn ghost small" type="button" data-image-action="trash" data-id="' + im.id + '">移至回收池</button>'
+        : '<span class="muted">—</span>';
+    return '<tr>' +
+    '<td>' + im.id + '</td>' +
+    '<td class="filename">' + esc(im.name) + '</td>' +
+    '<td class="status-cell">' + status + '</td>' +
+    '<td>' + im.box_count + '</td>' +
+    '<td>' + account + '</td>' +
+    '<td>' + details + '<span class="muted">' + esc(formatTime(inTrash ? im.trashed_at : im.updated_at)) + '</span></td>' +
+    '<td class="actions-cell">' + actions + '</td>' +
+    '</tr>';
+  }).join('');
+  renderAdminPagination();
+}
+
+function renderAdminPagination() {
+  const p = (S.admin && S.admin.pagination) || { page: 1, page_size: 50, total: 0, total_pages: 1 };
+  const first = p.total ? (p.page - 1) * p.page_size + 1 : 0;
+  const last = p.total ? first + (S.admin.images || []).length - 1 : 0;
+  $('#adminImagesSummary').textContent = p.total
+    ? '当前显示第 ' + first + '–' + last + ' 条，共 ' + p.total + ' 条'
+    : '当前筛选结果共 0 条';
+  $('#adminImagesPage').textContent = '第 ' + p.page + ' / ' + p.total_pages + ' 页';
+  const atFirst = p.page <= 1, atLast = p.page >= p.total_pages;
+  ['#adminImagesFirst', '#adminImagesPrev'].forEach(sel => { $(sel).disabled = atFirst; });
+  ['#adminImagesNext', '#adminImagesLast'].forEach(sel => { $(sel).disabled = atLast; });
+  const size = $('#adminImagePageSize');
+  if (document.activeElement !== size) size.value = String(p.page_size);
+}
+
+async function goAdminImagePage(target) {
+  if (!S.admin) return;
+  const p = S.admin.pagination;
+  const page = clamp(target, 1, p.total_pages);
+  if (page === p.page) return;
+  S.adminImagePage = page;
+  if (await loadAdmin()) {
+    const scroller = $('#adminImagesTable').closest('.table-scroll');
+    if (scroller) scroller.scrollTop = 0;
+  }
+}
+
+async function loadTrash() {
+  const seq = ++S.trashRequestSeq;
+  const res = await request('api/admin/trash');
+  if (seq !== S.trashRequestSeq) return false;
+  if (!res.ok) {
+    if (res.status === 403) toast('需要管理员权限');
+    else if (res.status !== 401) toast(res.data.error || '加载回收池失败');
+    return false;
+  }
+  S.adminTrash = res.data.images || [];
+  renderTrashPage();
+  return true;
+}
+
+/* ---------- dedicated recycle bin ---------- */
+function renderTrashPage() {
+  const items = S.adminTrash || [];
+  $('#trashNavCount').textContent = items.length;
+  $('#trashPageTotal').textContent = items.length;
+  const clearBtn = $('#clearTrashBtn');
+  clearBtn.disabled = S.clearingTrash || !items.length;
+  clearBtn.title = items.length ? '永久删除回收池中的全部照片和记录' : '回收池目前为空';
+  const grid = $('#trashGrid');
+  if (!items.length) {
+    grid.innerHTML = '<div class="trash-empty"><div class="trash-empty-mark">空</div>' +
+      '<h2>回收池为空</h2><p>标注员或管理员将照片移入回收池后，会显示在这里供预览和清理。</p></div>';
+    return;
+  }
+  grid.innerHTML = items.map(im => {
+    const count = Number(im.box_count) || 0;
+    const owner = esc(im.trashed_owner_username || '未知账号');
+    const by = esc(im.trashed_by_username || '管理员');
+    const src = esc('image/' + encodeURIComponent(im.name));
+    const name = esc(im.name);
+    return '<article class="trash-card" data-trash-id="' + im.id + '">' +
+      '<button class="trash-thumb" type="button" data-image-action="preview" data-id="' + im.id + '" aria-label="预览 ' + name + '">' +
+        '<img src="' + src + '" alt="" loading="lazy">' +
+        '<span class="trash-box-count' + (count ? '' : ' none') + '">' + (count ? count + ' 个标注框' : '0 个框 · 未标注') + '</span>' +
+      '</button>' +
+      '<div class="trash-card-body">' +
+        '<h3 title="' + name + '">' + name + '</h3>' +
+        '<div class="trash-meta">' +
+          '<div><span>原领取者</span><strong>' + owner + '</strong></div>' +
+          '<div><span>移入账号</span><strong>' + by + '</strong></div>' +
+          '<div><span>移入时间</span><strong>' + esc(formatTime(im.trashed_at)) + '</strong></div>' +
+        '</div>' +
+        '<div class="trash-card-actions">' +
+          '<button class="btn ghost small" type="button" data-image-action="preview" data-id="' + im.id + '">预览</button>' +
+          '<button class="btn ghost small" type="button" data-image-action="restore" data-id="' + im.id + '">恢复</button>' +
+          '<button class="btn danger small" type="button" data-image-action="purge" data-id="' + im.id + '">永久删除</button>' +
+        '</div>' +
+      '</div>' +
+    '</article>';
+  }).join('');
+}
+
+function closeTrashPreview() {
+  const trigger = S.trashPreviewTrigger;
+  S.trashPreviewRequest++;
+  S.trashPreviewId = null;
+  S.trashPreviewTrigger = null;
+  $('#trashPreviewModal').classList.add('hidden');
+  document.body.classList.remove('modal-open');
+  const loading = document.createElement('span');
+  loading.className = 'preview-loading';
+  loading.textContent = '正在加载…';
+  $('#trashPreviewStage').replaceChildren(loading);
+  $('#trashPreviewMeta').textContent = '';
+  $('#trashPreviewDelete').disabled = false;
+  if (trigger && trigger.isConnected) {
+    try { trigger.focus({ preventScroll: true }); } catch (err) {}
+  }
+}
+
+async function openTrashPreview(id, trigger) {
+  const im = S.adminTrash.find(x => x.id === id);
+  if (!im) return;
+  const seq = ++S.trashPreviewRequest;
+  S.trashPreviewId = id;
+  S.trashPreviewTrigger = trigger || null;
+  const modal = $('#trashPreviewModal');
+  const stage = $('#trashPreviewStage');
+  const meta = $('#trashPreviewMeta');
+  const del = $('#trashPreviewDelete');
+  $('#trashPreviewTitle').textContent = im.name;
+  meta.textContent = '原领取者：' + (im.trashed_owner_username || '未知账号') +
+    ' · ' + (im.box_count ? im.box_count + ' 个标注框' : '没有标注框') +
+    ' · 移入：' + (im.trashed_by_username || '管理员') + ' ' + formatTime(im.trashed_at);
+  const loading = document.createElement('span');
+  loading.className = 'preview-loading';
+  loading.textContent = '正在加载原图与标注…';
+  stage.replaceChildren(loading);
+  del.disabled = false;
+  modal.classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  $('#trashPreviewClose').focus();
+  const res = await request('api/images/' + id);
+  if (seq !== S.trashPreviewRequest || S.trashPreviewId !== id) return;
+  const detail = res.data && res.data.image;
+  if (!res.ok || !detail || detail.status !== 'trashed') {
+    const failure = document.createElement('span');
+    failure.className = 'preview-loading';
+    failure.textContent = res.status === 404 ? '这条回收池记录已不存在，请关闭预览并刷新列表。' : (res.data.error || '加载照片详情失败，请稍后重试。');
+    stage.replaceChildren(failure);
+    del.disabled = true;
+    if (res.status === 404) toast('这条回收池记录已不存在', 3200);
+    return;
+  }
+  const frame = document.createElement('div');
+  frame.className = 'preview-frame';
+  const img = document.createElement('img');
+  img.alt = detail.name;
+  img.addEventListener('error', () => {
+    if (seq !== S.trashPreviewRequest) return;
+    const failure = document.createElement('span');
+    failure.className = 'preview-loading';
+    failure.textContent = '原图文件缺失或加载失败，仍可永久删除这条记录。';
+    stage.replaceChildren(failure);
+  }, { once: true });
+  img.src = 'image/' + encodeURIComponent(detail.name);
+  const overlay = document.createElement('div');
+  overlay.className = 'preview-boxes';
+  for (const b of detail.boxes || []) {
+    const cls = Number(b.cls) || 0;
+    const box = document.createElement('div');
+    box.className = 'preview-box';
+    box.style.setProperty('--box-color', COLORS[cls % COLORS.length]);
+    box.style.left = ((Number(b.cx) - Number(b.w) / 2) * 100).toFixed(3) + '%';
+    box.style.top = ((Number(b.cy) - Number(b.h) / 2) * 100).toFixed(3) + '%';
+    box.style.width = (Number(b.w) * 100).toFixed(3) + '%';
+    box.style.height = (Number(b.h) * 100).toFixed(3) + '%';
+    const label = document.createElement('span');
+    label.className = 'preview-box-label';
+    label.textContent = (cls + 1) + ' ' + ((S.classes && S.classes[cls]) || ('类别 ' + cls));
+    box.appendChild(label);
+    overlay.appendChild(box);
+  }
+  frame.append(img, overlay);
+  stage.replaceChildren(frame);
+}
+
+async function purgeTrashedImage(im, btn) {
+  if (!confirm('永久删除「' + im.name + '」？\n' + (im.box_count > 0
+    ? '照片、' + im.box_count + ' 个标注框和回收池记录会一并删除，退出导出。'
+    : '照片、标注记录和回收池记录会一并删除。') + '\n此操作无法撤销。')) return false;
+  if (!confirm('请再确认一次：永久删除后，无法从本站回收池恢复「' + im.name + '」。')) return false;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await request('api/admin/images/' + im.id, { method: 'DELETE', body: { version: im.version } });
+    if (!res.ok) {
+      toast(res.data.error || '永久删除失败，请刷新后重试', 4500);
+      if (res.status === 409) await loadAdmin();
+      return false;
+    }
+    toast('已永久删除，不再包含在公开导出中', 3800);
+    if (S.trashPreviewId === im.id) closeTrashPreview();
+    await loadAdmin();
+    if (S.view === 'trash') await loadTrash();
+    return true;
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
+
+async function onImageAction(ev) {
+  const btn = ev.target.closest('button[data-image-action]');
+  if (!btn || !S.user || S.user.role !== 'admin' || !S.admin || btn.disabled) return;
+  const id = Number(btn.dataset.id);
+  const fromTrash = btn.closest('#trashGrid') !== null;
+  const im = fromTrash
+    ? S.adminTrash.find(x => x.id === id)
+    : S.admin.images.find(x => x.id === id);
+  if (!im) return;
+  const action = btn.dataset.imageAction;
+  if (action === 'preview') { await openTrashPreview(id, btn); return; }
+  if (action === 'purge') { await purgeTrashedImage(im, btn); return; }
+  if (action === 'trash') {
+    if (!confirm('将「' + im.name + '」移入回收池？\n' + (im.owner_id === S.user.id
+      ? '原图、标注和归属都保留，可从回收池恢复。'
+      : '原图、标注和归属都保留；恢复后会回到' + (im.owner_username ? '「' + im.owner_username + '」' : '原领取者') + '的图片池。'))) return;
+    if (!await flushSave()) return;
+    if (S.curId === id) {
+      S.dirty = false;
+      clearTimeout(S.saveTimer);
+      S.saveTimer = null;
+    }
+  } else if (action === 'restore') {
+    const owner = S.admin.users.find(x => x.id === im.trashed_owner_id);
+    const target = owner && owner.is_active ? '恢复到「' + owner.username + '」的图片池' : '原领取者账号已停用或不存在，当前无法恢复';
+    if (!confirm('恢复「' + im.name + '」？\n' + target + '，' + (im.box_count > 0
+      ? '原有 ' + im.box_count + ' 个框会保留，并重新计入已标定和导出 ZIP。'
+      : '不会自动分配给其他人。'))) return;
+  } else return;
+  btn.disabled = true;
+  try {
+    const base = 'api/admin/images/' + id;
+    const res = action === 'trash'
+      ? await request('api/images/' + id + '/trash', { method: 'POST', body: { version: im.version } })
+      : await request(base + '/restore', { method: 'POST', body: { version: im.version } });
+    if (!res.ok) {
+      toast(res.data.error || (action === 'restore' ? '恢复失败，请重试' : '移入回收池失败，请重试'), 4500);
+    } else {
+      toast(action === 'trash' ? '已移至回收池，可由管理员恢复' : '已恢复到原领取者的图片池，原有标注保留', 3800);
+    }
+    if (action === 'trash') await loadAnnotationState();
+    await loadAdmin();
+    if (S.view === 'trash') await loadTrash();
+  } finally {
+    if (btn.isConnected) btn.disabled = false;
+  }
+}
+
+async function createUser(ev) {
+  ev.preventDefault();
+  const username = $('#newUsername').value.trim();
+  const password = $('#newPassword').value;
+  const role = $('#newRole').value;
+  if (username.length < 2) { toast('用户名至少 2 位'); return; }
+  if (password.length < 6 || password.length > 128) { toast('密码长度需为 6–128 位'); return; }
+  const btn = ev.target.querySelector('button[type="submit"]');
+  btn.disabled = true;
+  const res = await request('api/admin/users', { method: 'POST', body: { username, password, role } });
+  btn.disabled = false;
+  if (!res.ok) { toast(res.data.error || '创建账号失败'); return; }
+  ev.target.reset();
+  toast('账号「' + res.data.user.username + '」已创建');
+  await loadAdmin();
+}
+
+async function onUserAction(ev) {
+  const btn = ev.target.closest('button[data-user-action]');
+  if (!btn || !S.admin) return;
+  const id = Number(btn.dataset.id);
+  const user = S.admin.users.find(u => u.id === id);
+  if (!user) return;
+  const action = btn.dataset.userAction;
+  if (action === 'toggle') {
+    const active = btn.dataset.active === '1';
+    if (!active && !confirm('停用账号「' + user.username + '」？\nTA 名下未标注的图片会放回公共资源池，已标定的图片会保留。')) return;
+    btn.disabled = true;
+    const res = await request('api/admin/users/' + id + '/active', { method: 'POST', body: { active } });
+    btn.disabled = false;
+    if (!res.ok) { toast(res.data.error || '操作失败'); return; }
+    toast(active ? '账号已启用' : '账号已停用，未标注图片已放回资源池');
+    await loadAdmin();
+  } else if (action === 'password') {
+    const pw = prompt('为账号「' + user.username + '」设置新密码（6–128 位）：');
+    if (pw === null) return;
+    if (pw.length < 6 || pw.length > 128) { toast('密码长度需为 6–128 位'); return; }
+    const res = await request('api/admin/users/' + id + '/password', { method: 'POST', body: { password: pw } });
+    if (!res.ok) { toast(res.data.error || '修改密码失败'); return; }
+    toast('已更新「' + user.username + '」的密码');
+  }
+}
+
+async function saveClasses() {
+  const raw = $('#classInput').value;
+  const list = raw.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+  const classes = [];
+  for (const c of list) if (!classes.includes(c)) classes.push(c);
+  if (!classes.length || classes.length > 50) { toast('请填写 1–50 个类别'); return; }
+  if (classes.some(c => c.length > 50)) { toast('单个类别名最多 50 个字符'); return; }
+  const btn = $('#saveClassesBtn');
+  btn.disabled = true;
+  const res = await request('api/admin/classes', { method: 'POST', body: { classes } });
+  btn.disabled = false;
+  if (!res.ok) { toast(res.data.error || '保存类别失败'); return; }
+  S.classes = res.data.classes;
+  if (S.activeClass >= S.classes.length) S.activeClass = 0;
+  renderClassBar();
+  toast('标注类别已保存');
+  await loadAdmin();
+}
+
+async function resetPool() {
+  if (!confirm('确定把全部照片放回公共资源池吗？\n所有已完成标注都会被清空，每个人都必须重新领取，此操作无法撤销。')) return;
+  const btn = $('#resetPoolBtn');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '正在重置…';
+  try {
+    clearTimeout(S.saveTimer);
+    S.saveTimer = null;
+    if (S.savingPromise) await S.savingPromise;
+    const res = await request('api/admin/reset_pool', { method: 'POST' });
+    if (!res.ok) { toast(res.data.error || '重置失败'); return; }
+    toast('已把 ' + res.data.reset + ' 张照片全部放回公共资源池');
+    S.loadToken++;
+    S.curId = null;
+    S.boxes = [];
+    S.sel = -1;
+    S.dirty = false;
+    imgReady = false;
+    updateEditorHeader();
+    renderBoxList();
+    render();
+    await loadAdmin();
+    if (S.view === 'workbench') await loadAnnotationState({ selectFirst: true });
+    else {
+      const state = await request('api/state');
+      if (state.ok) {
+        S.images = state.data.images || [];
+        updateStats(state.data.stats);
+        renderImageList();
+      }
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function clearResourcePool() {
+  if (S.clearingPool) return;
+  const count = Number((S.admin && S.admin.stats && S.admin.stats.pool) || 0);
+  if (!count) { toast('资源池目前没有待领取的照片'); return; }
+  if (!confirm('确定永久清除资源池中的 ' + count + ' 张待领取照片吗？\n仅删除尚未被领取的原图及记录；已领取、已标定和回收池中的照片不受影响。\n清除后不可恢复。')) return;
+  const btn = $('#clearPoolBtn');
+  const old = btn.textContent;
+  S.clearingPool = true;
+  btn.disabled = true;
+  btn.textContent = '正在清除…';
+  try {
+    const res = await request('api/admin/pool/clear', { method: 'POST' });
+    if (!res.ok) { toast(res.data.error || '清除资源池失败，请刷新后重试', 3800); return; }
+    toast(res.data.cleared
+      ? '已永久清除资源池中的 ' + res.data.cleared + ' 张照片'
+      : '资源池中没有可清除的照片，可能有照片刚被领取', 3800);
+    await loadAdmin();
+    const state = await request('api/state');
+    if (state.ok) {
+      S.images = state.data.images || [];
+      updateStats(state.data.stats);
+      renderImageList();
+    }
+  } finally {
+    S.clearingPool = false;
+    btn.textContent = old;
+    btn.disabled = !(S.admin && S.admin.stats.pool);
+  }
+}
+
+async function clearTrash() {
+  if (S.clearingTrash) return;
+  const count = (S.adminTrash || []).length;
+  if (!count) { toast('回收池目前没有照片'); return; }
+  if (!confirm('确定一键清空回收池吗？\n将永久删除回收池中的全部 ' + count + ' 张照片、其中所有标注框及回收记录。\n已领取、未领取和已标定的照片不受影响；清空后不可恢复。')) return;
+  const btn = $('#clearTrashBtn');
+  const old = btn.textContent;
+  S.clearingTrash = true;
+  btn.disabled = true;
+  btn.textContent = '正在清空…';
+  try {
+    const res = await request('api/admin/trash/clear', { method: 'POST' });
+    if (!res.ok) { toast(res.data.error || '清空回收池失败，请刷新后重试', 4200); return; }
+    if (S.trashPreviewId) closeTrashPreview();
+    toast(res.data.cleared
+      ? '已永久清空回收池中的 ' + res.data.cleared + ' 张照片'
+      : '回收池中没有可清空的照片，可能刚刚已被恢复或删除', 3800);
+  } finally {
+    S.clearingTrash = false;
+    btn.textContent = old;
+    if (S.user && S.user.role === 'admin' && S.view === 'trash') await Promise.all([loadAdmin(), loadTrash()]);
+  }
+}
+
+/* ---------- upload ---------- */
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (S.uploading) { toast('正在上传，请稍候'); return; }
+  S.uploading = true;
+  const progress = $('#uploadProgress');
+  const bar = $('#uploadBar');
+  const text = $('#uploadText');
+  progress.classList.remove('hidden');
+  bar.style.width = '0%';
+  const maxMB = Number(S.admin && S.admin.max_upload_mb) || 100;
+  const maxBytes = Math.floor(maxMB * 1024 * 1024 * 0.9);
+  const maxFiles = Number(S.admin && S.admin.max_upload_files) || 300;
+  const skipped = [];
+  const batches = [];
+  let current = [], curBytes = 0;
+  for (const f of files) {
+    if (f.size > maxBytes) {
+      skipped.push({ name: f.name, reason: '超过单次上传大小限制' });
+      continue;
+    }
+    if (current.length >= maxFiles || curBytes + f.size > maxBytes) {
+      batches.push(current);
+      current = [];
+      curBytes = 0;
+    }
+    current.push(f);
+    curBytes += f.size;
+  }
+  if (current.length) batches.push(current);
+  const totalValid = batches.reduce((n, b) => n + b.length, 0);
+  let done = 0, addedCount = 0, failed = false;
+  try {
+    for (const batch of batches) {
+      text.textContent = '正在上传第 ' + (done + 1) + '–' + (done + batch.length) + ' 张，共 ' + totalValid + ' 张…';
+      const fd = new FormData();
+      for (const f of batch) fd.append('files', f, f.name);
+      const res = await request('api/admin/upload', { method: 'POST', body: fd });
+      if (!res.ok) {
+        failed = true;
+        text.textContent = '上传中断：' + (res.data.error || '请求失败');
+        toast(res.data.error || '上传失败', 3500);
+        break;
+      }
+      addedCount += (res.data.added || []).length;
+      for (const s of (res.data.skipped || [])) skipped.push(s);
+      done += batch.length;
+      bar.style.width = Math.round(done / Math.max(1, totalValid) * 100) + '%';
+    }
+    if (!failed) {
+      bar.style.width = '100%';
+      let msg = '上传完成：新增 ' + addedCount + ' 张，全部进入公共资源池';
+      if (skipped.length) msg += '；忽略 ' + skipped.length + ' 张（' + skipped.slice(0, 3).map(s => s.name + '：' + s.reason).join('；') + (skipped.length > 3 ? '…' : '') + '）';
+      text.textContent = msg;
+      toast('上传完成：新增 ' + addedCount + ' 张，已放入公共资源池' + (skipped.length ? '，忽略 ' + skipped.length + ' 张' : ''), 3600);
+    }
+  } finally {
+    S.uploading = false;
+    const input = $('#fileInput');
+    if (input) input.value = '';
+  }
+  if (addedCount > 0 || failed) {
+    await loadAdmin();
+    const sum = await request('api/summary');
+    if (sum.ok) updateStats(sum.data);
+  }
+}
+
+async function exportZip() {
+  const btn = $('#exportZipBtn');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在打包…';
+  try {
+    let r;
+    try { r = await fetch('api/admin/export_zip', { credentials: 'same-origin' }); }
+    catch (err) { toast('导出失败，请检查网络'); return; }
+    if (r.status === 401) { handleSessionExpired(); return; }
+    if (!r.ok) {
+      let msg = '导出失败';
+      try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (err) {}
+      toast(msg);
+      return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    a.href = url;
+    a.download = 'yolo_labeled_' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '_' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast('导出包已生成，包含已标定图片与 YOLO 标签');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+/* ---------- service availability ---------- */
+const MONITOR_RANGE_LABELS = { '1h': '近 1 小时', '6h': '近 6 小时', '24h': '近 24 小时', '7d': '近 7 天', '30d': '近 30 天' };
+const MONITOR_STATE_LABELS = { online: '在线', offline: '离线', waiting: '等待首次心跳' };
+
+function monitorPad(n) { return String(n).padStart(2, '0'); }
+function monitorFullTime(ts) {
+  if (ts === null || ts === undefined) return '—';
+  const d = new Date(Number(ts) * 1000);
+  return d.getFullYear() + '-' + monitorPad(d.getMonth() + 1) + '-' + monitorPad(d.getDate()) + ' ' + monitorPad(d.getHours()) + ':' + monitorPad(d.getMinutes()) + ':' + monitorPad(d.getSeconds());
+}
+function monitorAxisTime(ts, range) {
+  const d = new Date(Number(ts) * 1000);
+  const hm = monitorPad(d.getHours()) + ':' + monitorPad(d.getMinutes());
+  if (range === '1h' || range === '6h') return hm;
+  if (range === '24h') return monitorPad(d.getMonth() + 1) + '-' + monitorPad(d.getDate()) + ' ' + hm;
+  return monitorPad(d.getMonth() + 1) + '-' + monitorPad(d.getDate());
+}
+function monitorDuration(seconds) {
+  const s = Math.max(0, Number(seconds) || 0);
+  if (s < 60) return s.toFixed(0) + ' 秒';
+  if (s < 3600) return (s / 60).toFixed(s < 600 ? 1 : 0) + ' 分钟';
+  if (s < 86400) return (s / 3600).toFixed(s < 36000 ? 2 : 1) + ' 小时';
+  return (s / 86400).toFixed(2) + ' 天';
+}
+function monitorRelative(age) {
+  if (age === null || age === undefined) return '尚未收到心跳';
+  if (age < 2) return '刚刚';
+  if (age < 60) return Math.floor(age) + ' 秒前';
+  if (age < 3600) return Math.floor(age / 60) + ' 分钟前';
+  if (age < 86400) return Math.floor(age / 3600) + ' 小时前';
+  return Math.floor(age / 86400) + ' 天前';
+}
+function monitorPercent(value) {
+  if (value === null || value === undefined) return '—';
+  return Number(value).toFixed(2) + '%';
+}
+function monitorScoreClass(value) {
+  if (value === null || value === undefined) return '';
+  if (value >= 99.995) return 'good';
+  if (value >= 95) return 'medium';
+  return 'bad';
+}
+function monitorAvailability(probeId) {
+  const history = S.monitorHistory;
+  if (!history || history.range !== S.monitorRange) return null;
+  if (probeId === 'overall') return history.overall || null;
+  return (history.probes || []).find(item => item.id === probeId) || null;
+}
+
+function renderMonitorStatus() {
+  const data = S.monitorStatus;
+  const hero = $('#monitorHero');
+  const title = $('#monitorHeroTitle');
+  const copy = $('#monitorHeroCopy');
+  const count = $('#monitorOnlineCount');
+  const cards = $('#monitorCards');
+  if (!data) {
+    hero.className = 'monitor-hero ' + (S.monitorStatusError ? 'offline' : 'waiting');
+    title.textContent = S.monitorStatusError ? '暂时无法读取监控状态' : '正在读取探针状态…';
+    copy.textContent = S.monitorStatusError ? '监控接口暂时不可用，页面将自动重试。' : '请稍候，正在汇总两台主机的最近心跳。';
+    count.textContent = '—';
+    cards.innerHTML = S.monitorStatusError ? '<div class="monitor-empty error">实时状态暂时不可用，将自动重试。</div>' : '';
+    return;
+  }
+  const summary = data.summary || {};
+  const probes = data.probes || [];
+  const total = summary.total || 0;
+  const online = summary.online || 0;
+  const offline = summary.offline || 0;
+  const waiting = summary.waiting || 0;
+  const state = summary.state || 'waiting';
+  hero.className = 'monitor-hero ' + (['online', 'degraded', 'offline'].includes(state) ? state : 'waiting');
+  count.textContent = online + ' / ' + total;
+  if (state === 'online') {
+    title.textContent = '全部主机在线';
+    copy.textContent = '所有已配置的探针均在正常上报，两台主机当前在线。';
+  } else if (state === 'offline') {
+    title.textContent = '主机离线';
+    copy.textContent = '最近心跳已超过离线阈值，请检查主机电源、网络和探针服务。';
+  } else if (state === 'waiting') {
+    title.textContent = '等待探针首次上报';
+    copy.textContent = '监控接口已就绪，收到探针的首次心跳后会显示在线。';
+  } else {
+    title.textContent = online ? '部分主机在线' : '服务尚未全部上线';
+    copy.textContent = online
+      ? (offline ? online + ' 台在线，' + offline + ' 台离线' + (waiting ? '，' + waiting + ' 台等待首次心跳' : '') + '。' : online + ' 台在线，' + waiting + ' 台等待首次心跳。')
+      : offline + ' 台离线，' + waiting + ' 台等待首次心跳。';
+  }
+  const elapsed = Math.max(0, (Date.now() - S.monitorStatusAt) / 1000);
+  cards.innerHTML = probes.map(probe => {
+    const st = probe.state || 'waiting';
+    const age = probe.age_seconds === null || probe.age_seconds === undefined ? null : Number(probe.age_seconds) + elapsed;
+    const history = monitorAvailability(probe.id);
+    const score = history && history.availability !== null ? history.availability : null;
+    const scoreClass = history ? monitorScoreClass(score) : '';
+    const rangeLabel = MONITOR_RANGE_LABELS[S.monitorRange] || '当前区间';
+    const scoreNote = history && history.observed_seconds > 0
+      ? '在线 ' + monitorDuration(history.online_seconds) + ' / 已监测 ' + monitorDuration(history.observed_seconds)
+      : (st === 'waiting' ? '等待首次心跳' : rangeLabel + '内暂无样本');
+    return '<article class="monitor-card ' + st + '" role="listitem">' +
+      '<div class="monitor-card-head"><div class="monitor-card-title"><h2>' + esc(probe.name) + '</h2>' +
+      '<div class="monitor-card-location">' + esc(probe.location) + '</div></div>' +
+      '<span class="monitor-status-pill ' + st + '"><i></i>' + (MONITOR_STATE_LABELS[st] || st) + '</span></div>' +
+      '<p class="monitor-card-desc">' + esc(probe.description || '主机心跳探针') + '</p>' +
+      '<div class="monitor-metrics">' +
+      '<div class="monitor-metric monitor-metric-age"><span>最近心跳</span><strong>' + monitorRelative(age) + '</strong><small>' + (probe.last_seen !== null ? esc(monitorFullTime(probe.last_seen)) : '尚无上报记录') + '</small></div>' +
+      '<div class="monitor-metric monitor-metric-score ' + scoreClass + '"><span>' + esc(rangeLabel) + '可用性</span><strong>' + monitorPercent(score) + '</strong><small>' + esc(scoreNote) + '</small></div>' +
+      '</div><div class="monitor-card-foot"><span>上报周期 <strong>' + Number(data.heartbeat_interval_seconds) + ' 秒</strong></span>' +
+      '<span>离线判定 <strong>' + Number(data.offline_after_seconds) + ' 秒无心跳</strong></span>' +
+      '<span>判据 <strong>探针心跳</strong></span></div></article>';
+  }).join('');
+}
+
+async function loadMonitorStatus() {
+  const seq = ++S.monitorStatusSeq;
+  S.monitorStatusLoading = true;
+  try {
+    const res = await request('api/monitor/status');
+    if (seq !== S.monitorStatusSeq || !S.user || S.view !== 'monitor') return false;
+    if (!res.ok) {
+      S.monitorStatusError = res.data.error || '读取实时状态失败';
+      renderMonitorStatus();
+      return false;
+    }
+    S.monitorStatus = res.data;
+    S.monitorStatusAt = Date.now();
+    S.monitorStatusError = '';
+    renderMonitorStatus();
+    return true;
+  } finally {
+    if (seq === S.monitorStatusSeq) {
+      S.monitorStatusLoading = false;
+      const badge = $('#monitorLiveBadge');
+      const failed = Boolean(S.monitorStatusError);
+      badge.classList.toggle('stale', failed);
+      badge.innerHTML = failed ? '<i></i>更新中断 · 将自动重试' : '<i></i>实时更新 · 每 5 秒';
+    }
+  }
+}
+
+function monitorBucketClass(value) {
+  if (value === null || value === undefined) return 'unknown';
+  if (value >= 99.995) return 'online';
+  if (value > 0) return 'partial';
+  return 'offline';
+}
+function renderMonitorTimeline(buckets) {
+  if (!buckets || !buckets.length) return '<div class="monitor-timeline"><i class="monitor-bucket unknown" title="尚无监测数据"></i></div>';
+  return '<div class="monitor-timeline">' + buckets.map(bucket => {
+    const value = bucket.availability;
+    const tip = value === null || value === undefined
+      ? '尚未监测'
+      : monitorPercent(value) + ' 在线 · ' + monitorFullTime(bucket.start) + ' 至 ' + monitorFullTime(bucket.end);
+    return '<i class="monitor-bucket ' + monitorBucketClass(value) + '" title="' + esc(tip) + '"></i>';
+  }).join('') + '</div>';
+}
+function renderMonitorAxis(history) {
+  const buckets = history.buckets || [];
+  if (!buckets.length) return '';
+  return '<div class="monitor-axis"><span>' + esc(monitorAxisTime(buckets[0].start, history.range)) + '</span><span>' +
+    esc(monitorAxisTime(buckets[buckets.length - 1].end, history.range)) + '</span></div>';
+}
+function renderMonitorRow(key, name, sub, state, record, history, isOverall) {
+  const score = record && record.availability !== null ? record.availability : null;
+  return '<div class="monitor-history-row ' + (isOverall ? 'overall' : '') + '">' +
+    '<div class="monitor-row-identity"><strong><i class="' + esc(state) + '"></i>' + esc(name) + '</strong><small>' + esc(sub) + '</small></div>' +
+    '<div class="monitor-timeline-wrap">' + renderMonitorTimeline(record && record.buckets) + renderMonitorAxis({ range: history.range, buckets: record && record.buckets }) + '</div>' +
+    '<div class="monitor-row-score ' + monitorScoreClass(score) + '"><strong>' + monitorPercent(score) + '</strong><small>' +
+    (record && record.observed_seconds > 0 ? '在线 ' + monitorDuration(record.online_seconds) : '暂无观察数据') + '</small></div></div>';
+}
+function renderMonitorHistory() {
+  const box = $('#monitorHistory');
+  const note = $('#monitorNote');
+  const history = S.monitorHistory;
+  if (!history || history.range !== S.monitorRange) {
+    box.innerHTML = S.monitorHistoryError
+      ? '<div class="monitor-empty error">' + esc(S.monitorHistoryError) + '，将自动重试。</div>'
+      : S.monitorHistoryLoading ? '<div class="monitor-empty">正在加载历史可用性…</div>' : '<div class="monitor-empty">请选择时间范围。</div>';
+    return;
+  }
+  const statusById = {};
+  if (S.monitorStatus && S.monitorStatus.probes) S.monitorStatus.probes.forEach(p => { statusById[p.id] = p.state; });
+  const rows = [];
+  const overallState = S.monitorStatus ? S.monitorStatus.summary.state : 'waiting';
+  const overallDot = overallState === 'online' ? 'online' : overallState === 'offline' ? 'offline' : 'waiting';
+  rows.push(renderMonitorRow('overall', '两台主机同时在线', '可用性统计口径：所有已配置主机均在线', overallDot, history.overall, history, true));
+  (history.probes || []).forEach(probe => {
+    const state = statusById[probe.id] || probe.state || 'waiting';
+    rows.push(renderMonitorRow(probe.id, probe.name, probe.location, state, probe, history, false));
+  });
+  box.innerHTML = rows.join('');
+  const since = history.tracking_since ? monitorFullTime(history.tracking_since) : '—';
+  note.textContent = '采样间隔 ' + history.heartbeat_interval_seconds + ' 秒 · 连续 ' + history.offline_after_seconds +
+    ' 秒未收到心跳判定离线 · 从 ' + since + ' 开始监测，时间线不会把监测启用前的时间计为离线。';
+}
+
+async function loadMonitorHistory() {
+  const range = S.monitorRange;
+  const seq = ++S.monitorHistorySeq;
+  S.monitorHistoryLoading = true;
+  S.monitorHistoryError = '';
+  renderMonitorHistory();
+  try {
+    const res = await request('api/monitor/history?range=' + encodeURIComponent(range));
+    if (seq !== S.monitorHistorySeq || !S.user || S.view !== 'monitor' || range !== S.monitorRange) return false;
+    if (!res.ok) {
+      S.monitorHistoryError = res.data.error || '读取历史可用性失败';
+      renderMonitorHistory();
+      return false;
+    }
+    S.monitorHistory = res.data;
+    S.monitorHistoryRange = range;
+    S.monitorLastHistoryAt = Date.now();
+    S.monitorHistoryError = '';
+    renderMonitorHistory();
+    renderMonitorStatus();
+    return true;
+  } finally {
+    if (seq === S.monitorHistorySeq) S.monitorHistoryLoading = false;
+  }
+}
+
+async function refreshMonitor(showToast = true) {
+  const btn = $('#monitorRefreshBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const [statusOk, historyOk] = await Promise.all([loadMonitorStatus(), loadMonitorHistory()]);
+    if (showToast) toast(statusOk && historyOk ? '监控数据已刷新' : '部分监控数据读取失败，将自动重试');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function pollMonitor() {
+  if (!S.user || S.view !== 'monitor' || document.hidden || S.monitorPolling) return;
+  S.monitorPolling = true;
+  try {
+    await loadMonitorStatus();
+    if (!S.monitorHistory || S.monitorHistory.range !== S.monitorRange || Date.now() - S.monitorLastHistoryAt >= 30000) {
+      await loadMonitorHistory();
+    }
+  } finally {
+    S.monitorPolling = false;
+  }
+}
+
+/* ---------- polling ---------- */
+async function pollSummary() {
+  if (!S.user || S.view !== 'workbench' || document.hidden || S.claiming || S.pendingSwitch || S.polling) return;
+  S.polling = true;
+  try {
+    const res = await request('api/summary');
+    if (!res.ok || !S.user || S.view !== 'workbench') return;
+    updateStats(res.data);
+    const localUn = S.images.filter(x => !x.labeled).length;
+    const localLab = S.images.filter(x => x.labeled).length;
+    const countChanged = res.data.my_unlabeled !== localUn || res.data.my_labeled !== localLab;
+    if (countChanged && !S.dirty && !S.savingPromise && !S.pendingSwitch) {
+      await loadAnnotationState({ selectFirst: !S.curId });
+    }
+  } finally {
+    S.polling = false;
+  }
+}
+
+/* ---------- global events ---------- */
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && S.trashPreviewId && !$('#trashPreviewModal').classList.contains('hidden')) {
+    e.preventDefault();
+    closeTrashPreview();
+    return;
+  }
+  if (!S.user || S.view !== 'workbench' || $('#appView').classList.contains('hidden')) return;
+  if ((e.key === 'Delete' || e.key === 'Backspace') && S.curId && S.sel >= 0 && !S.pendingSwitch && !isEditableTarget(e.target)) {
+    e.preventDefault();
+    S.boxes.splice(S.sel, 1);
+    S.sel = -1;
+    markDirty();
+    render();
+    renderBoxList();
+    return;
+  }
+  if (e.key === 'Tab') {
+    if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    e.preventDefault();
+    const now = performance.now();
+    if (now - S.lastTabAt <= 650) {
+      S.lastTabAt = 0;
+      advanceByTab();
+    } else {
+      S.lastTabAt = now;
+    }
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (S.curId && imgReady) {
+    layoutCanvas();
+    render();
+  }
+});
+
+window.addEventListener('beforeunload', e => {
+  if (S.user && S.dirty) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && S.user && S.curId && S.dirty && !S.savingPromise) performSave();
+});
+
+function bindEvents() {
+  $('#loginTab').addEventListener('click', () => setAuthMode('login'));
+  $('#registerTab').addEventListener('click', () => setAuthMode('register'));
+  $('#authForm').addEventListener('submit', handleAuthSubmit);
+  $('#logoutBtn').addEventListener('click', logout);
+  $('#workbenchTab').addEventListener('click', () => { if (S.view !== 'workbench') showView('workbench'); });
+  $('#adminTab').addEventListener('click', () => { if (S.view !== 'admin') showView('admin'); });
+  $('#trashTab').addEventListener('click', () => { if (S.view !== 'trash') showView('trash'); });
+  $('#monitorTab').addEventListener('click', () => { if (S.view !== 'monitor') showView('monitor'); });
+  $('#monitorRefreshBtn').addEventListener('click', () => refreshMonitor(true));
+  document.querySelectorAll('.monitor-range-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const range = btn.dataset.monitorRange;
+      if (!MONITOR_RANGE_LABELS[range] || S.monitorRange === range) return;
+      S.monitorRange = range;
+      S.monitorHistory = null;
+      S.monitorHistoryError = '';
+      document.querySelectorAll('.monitor-range-btn').forEach(b => b.classList.toggle('active', b === btn));
+      renderMonitorStatus();
+      loadMonitorHistory();
+    });
+  });
+  $('#trashBackBtn').addEventListener('click', () => { if (S.view !== 'admin') showView('admin'); });
+  $('#trashRefreshBtn').addEventListener('click', async () => {
+    const [adminOk, trashOk] = await Promise.all([loadAdmin(), loadTrash()]);
+    if (adminOk && trashOk) toast('回收池已刷新');
+  });
+  $('#clearTrashBtn').addEventListener('click', clearTrash);
+  $('#trashGrid').addEventListener('click', onImageAction);
+  $('#trashPreviewClose').addEventListener('click', closeTrashPreview);
+  $('#trashPreviewDelete').addEventListener('click', () => {
+    const im = S.adminTrash.find(x => x.id === S.trashPreviewId);
+    if (im) purgeTrashedImage(im, $('#trashPreviewDelete'));
+  });
+  $('#trashPreviewModal').addEventListener('click', ev => {
+    if (ev.target === ev.currentTarget) closeTrashPreview();
+  });
+
+  $('#claimForm').addEventListener('submit', ev => { ev.preventDefault(); claimImages(); });
+  $('#claimMinus').addEventListener('click', () => {
+    const el = $('#claimCount');
+    el.value = Math.max(1, (parseInt(el.value, 10) || 1) - 1);
+  });
+  $('#claimPlus').addEventListener('click', () => {
+    const el = $('#claimCount');
+    el.value = Math.min(500, (parseInt(el.value, 10) || 0) + 1);
+  });
+  document.querySelectorAll('.filter-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      S.filter = btn.dataset.filter;
+      document.querySelectorAll('.filter-btn').forEach(b => b.classList.toggle('active', b === btn));
+      renderImageList();
+    });
+  });
+  $('#saveBtn').addEventListener('click', async () => {
+    if (!S.curId) return;
+    const ok = await flushSave();
+    toast(ok ? '已保存' : '保存未完成，请查看提示');
+  });
+  $('#releaseBtn').addEventListener('click', releaseCurrent);
+  $('#trashBtn').addEventListener('click', moveCurrentToTrash);
+
+  $('#adminRefreshBtn').addEventListener('click', async () => {
+    if (await loadAdmin()) toast('数据已刷新');
+  });
+  $('#exportZipBtn').addEventListener('click', exportZip);
+  $('#createUserForm').addEventListener('submit', createUser);
+  $('#usersTable').addEventListener('click', onUserAction);
+  $('#adminImagesTable').addEventListener('click', onImageAction);
+  $('#saveClassesBtn').addEventListener('click', saveClasses);
+  $('#resetPoolBtn').addEventListener('click', resetPool);
+  $('#clearPoolBtn').addEventListener('click', clearResourcePool);
+  $('#adminImageFilter').addEventListener('change', async ev => {
+    S.adminImageFilter = ev.target.value;
+    S.adminImagePage = 1;
+    await loadAdmin();
+  });
+  $('#adminImagePageSize').addEventListener('change', async ev => {
+    S.adminImagePageSize = Number(ev.target.value);
+    S.adminImagePage = 1;
+    await loadAdmin();
+  });
+  $('#adminImagesFirst').addEventListener('click', () => goAdminImagePage(1));
+  $('#adminImagesPrev').addEventListener('click', () => {
+    if (S.admin) goAdminImagePage(S.admin.pagination.page - 1);
+  });
+  $('#adminImagesNext').addEventListener('click', () => {
+    if (S.admin) goAdminImagePage(S.admin.pagination.page + 1);
+  });
+  $('#adminImagesLast').addEventListener('click', () => {
+    if (S.admin) goAdminImagePage(S.admin.pagination.total_pages);
+  });
+  $('#fileInput').addEventListener('change', ev => { uploadFiles(ev.target.files); });
+  const dz = $('#dropZone');
+  ['dragenter', 'dragover'].forEach(name => dz.addEventListener(name, ev => { ev.preventDefault(); ev.stopPropagation(); dz.classList.add('dragover'); }));
+  ['dragleave', 'dragend'].forEach(name => dz.addEventListener(name, ev => { ev.preventDefault(); ev.stopPropagation(); dz.classList.remove('dragover'); }));
+  dz.addEventListener('drop', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    dz.classList.remove('dragover');
+    if (ev.dataTransfer && ev.dataTransfer.files) uploadFiles(ev.dataTransfer.files);
+  });
+  window.addEventListener('dragover', ev => ev.preventDefault());
+  window.addEventListener('drop', ev => ev.preventDefault());
+}
+
+async function boot() {
+  bindEvents();
+  setInterval(pollSummary, 4000);
+  setInterval(pollMonitor, 5000);
+  const res = await request('api/me');
+  if (res.ok && res.data.authenticated) {
+    S.user = res.data.user;
+    S.csrf = res.data.csrf;
+    await enterApp();
+  } else {
+    showAuth('login');
+  }
+}
+
+boot();

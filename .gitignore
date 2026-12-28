@@ -1,0 +1,40 @@
+# Runtime data, user content and generated credentials
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+secret.key
+ADMIN_INITIAL_PASSWORD.txt
+
+# Local configuration and private keys
+.env
+.env.*
+!.env.example
+.dev.vars
+*.key
+*.pem
+*.pfx
+*.p12
+known_hosts
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Cloudflare / Wrangler
+.wrangler/
+node_modules/
+.test-artifacts/
+
+# Logs and editor files
+*.log
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

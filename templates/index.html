@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YOLO 协作标注站</title>
+  <link rel="stylesheet" href="static/style.css">
+  <script src="static/app.js" defer></script>
+</head>
+<body>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- 登录 / 注册 -->
+  <section id="authView" class="auth-view hidden">
+    <div class="auth-card">
+      <div class="brand-mark">YOLO<span>·</span>11n</div>
+      <h1>协作标注站</h1>
+      <p class="auth-sub">从公共资源池领取照片，在自己的图片池中完成标注。每个人的进度互不干扰。</p>
+      <div class="auth-tabs" role="tablist">
+        <button id="loginTab" class="auth-tab active" type="button">登录</button>
+        <button id="registerTab" class="auth-tab" type="button">注册新账号</button>
+      </div>
+      <form id="authForm" autocomplete="on">
+        <label class="field">
+          <span>用户名</span>
+          <input id="authUsername" name="username" type="text" maxlength="24" autocomplete="username" placeholder="2–24 位中英文、数字或下划线" required>
+        </label>
+        <label class="field">
+          <span>密码</span>
+          <input id="authPassword" name="password" type="password" minlength="6" maxlength="128" autocomplete="current-password" placeholder="至少 6 位" required>
+        </label>
+        <label id="confirmWrap" class="field hidden">
+          <span>确认密码</span>
+          <input id="authConfirm" type="password" minlength="6" maxlength="128" autocomplete="new-password" placeholder="再输入一次密码">
+        </label>
+        <p id="authError" class="form-error hidden"></p>
+        <button id="authSubmit" class="btn primary wide" type="submit">登录</button>
+      </form>
+      <p class="auth-foot">新注册账号默认为标注员。管理员可创建账号、上传照片并查看所有人的进度。</p>
+    </div>
+  </section>
+
+  <!-- 主界面 -->
+  <div id="appView" class="app hidden">
+    <header class="topbar">
+      <div class="brand"><div class="brand-mark small">YOLO<span>·</span>11n</div><strong>协作标注站</strong></div>
+      <nav class="topnav" aria-label="主导航">
+        <button id="workbenchTab" class="nav-btn active" type="button">标注工作台</button>
+        <button id="adminTab" class="nav-btn hidden" type="button">管理后台</button>
+        <button id="trashTab" class="nav-btn hidden" type="button">回收池<span id="trashNavCount" class="nav-count">0</span></button>
+        <button id="monitorTab" class="nav-btn" type="button">服务监控</button>
+      </nav>
+      <div class="userbox">
+        <span id="userName" class="user-name"></span>
+        <span id="userRole" class="role-chip"></span>
+        <button id="logoutBtn" class="btn ghost small" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <!-- 标注工作台 -->
+    <main id="workbenchView" class="workbench">
+      <section class="pool-bar">
+        <div class="pool-copy">
+          <span class="eyebrow">公共资源池</span>
+          <div class="pool-numbers">
+            <strong id="statPool">0</strong><span>张待领取</span>
+            <i></i>
+            <span class="mine">我的未标注 <strong id="statUnlabeled">0</strong></span>
+            <span class="mine done">已标定 <strong id="statLabeled">0</strong></span>
+          </div>
+        </div>
+        <form id="claimForm" class="claim-form">
+          <label for="claimCount">领取数量</label>
+          <div class="stepper">
+            <button type="button" id="claimMinus" aria-label="减少数量">−</button>
+            <input id="claimCount" type="number" min="1" max="500" step="1" value="10" inputmode="numeric">
+            <button type="button" id="claimPlus" aria-label="增加数量">+</button>
+          </div>
+          <button id="claimBtn" class="btn primary" type="submit">随机获取</button>
+        </form>
+      </section>
+
+      <section class="workspace">
+        <aside class="panel list-panel">
+          <div class="panel-head">
+            <h2>我的图片池</h2>
+            <span id="listTotal" class="muted small"></span>
+          </div>
+          <div class="filters" role="tablist">
+            <button class="filter-btn active" data-filter="all" type="button">全部</button>
+            <button class="filter-btn" data-filter="unlabeled" type="button">未标注</button>
+            <button class="filter-btn" data-filter="labeled" type="button">已标定</button>
+          </div>
+          <div id="imgList" class="img-list"></div>
+        </aside>
+
+        <section class="panel canvas-panel">
+          <div class="canvas-head">
+            <div class="cur-title">
+              <span id="curName" class="cur-name">尚未选择图片</span>
+              <span id="curStatus" class="st bad hidden">未标注</span>
+            </div>
+            <div class="canvas-actions">
+              <span id="saveState" class="save-state">就绪</span>
+              <button id="saveBtn" class="btn ghost small" type="button">保存</button>
+              <button id="trashBtn" class="btn ghost danger-text small" type="button">移至回收池</button>
+            </div>
+          </div>
+          <div id="canvasWrap" class="canvas-wrap">
+            <canvas id="canvas" width="640" height="480"></canvas>
+            <div id="emptyHint" class="empty-hint">
+              <div class="empty-icon">＋</div>
+              <strong>还没有可标注的图片</strong>
+              <span>点击上方「随机获取」从公共资源池领取照片</span>
+            </div>
+          </div>
+          <div class="canvas-tip">
+            <span>拖拽画框 · 拖动框移动 · 拖右下角缩放 · Delete 删除选中框</span>
+            <span class="tab-tip">连续按 <kbd>Tab</kbd> <kbd>Tab</kbd> 保存并切下一张</span>
+          </div>
+        </section>
+
+        <aside class="panel tool-panel">
+          <div class="panel-head"><h2>标注工具</h2></div>
+          <div class="tool-block">
+            <div class="tool-label">画框类别 <span class="muted small">点击切换</span></div>
+            <div id="classBar" class="class-bar"></div>
+          </div>
+          <div class="tool-block boxes-block">
+            <div class="tool-label">当前框 <span id="boxCount" class="muted small"></span></div>
+            <div id="boxList" class="box-list"></div>
+          </div>
+          <button id="releaseBtn" class="btn ghost danger-text wide" type="button" title="清空标注并让其他人可以领取">清除标注并放回公共资源池</button>
+          <p class="tool-note">有框即进入「已标定」，框数为 0 时显示红色「未标注」。修改后自动保存，也可以继续编辑已标定的图片。</p>
+        </aside>
+      </section>
+    </main>
+
+    <!-- 管理后台 -->
+    <main id="adminView" class="admin hidden">
+      <div class="admin-head">
+        <div>
+          <span class="eyebrow">ADMIN CONSOLE</span>
+          <h1>管理后台</h1>
+          <p class="muted">管理标注账号、上传原始照片并查看每个人的领取与标定进度。</p>
+        </div>
+        <div class="admin-head-actions">
+          <button id="adminRefreshBtn" class="btn ghost" type="button">刷新数据</button>
+          <button id="exportZipBtn" class="btn primary" type="button">导出全部已标定 ZIP</button>
+        </div>
+      </div>
+
+      <section class="admin-stats">
+        <div class="card stat-card accent"><span>资源池 · 待领取</span><strong id="admPool">–</strong><small>未分配给任何人</small></div>
+        <div class="card stat-card red"><span>个人未标注</span><strong id="admUnlabeled">–</strong><small>已领取 · 0 个框</small></div>
+        <div class="card stat-card green"><span>已标定</span><strong id="admLabeled">–</strong><small>至少 1 个框</small></div>
+        <div class="card stat-card amber"><span>回收池</span><strong id="admTrashed">–</strong><small>可恢复 · 保留原图和标注</small></div>
+        <div class="card stat-card"><span>照片总数</span><strong id="admTotal">–</strong><small>含回收池 · 永久删除后不再计入</small></div>
+        <div class="card stat-card"><span>标注员账号</span><strong id="admAnnotators">–</strong><small>启用中</small></div>
+        <div class="card stat-card"><span>账号总数</span><strong id="admUsers">–</strong><small>含管理员</small></div>
+      </section>
+
+      <section class="card class-stats-card" aria-labelledby="classStatsTitle">
+        <div class="card-title-row">
+          <div>
+            <h2 id="classStatsTitle">各类别有效标注</h2>
+            <p class="muted small">仅统计已标定且未进入回收池的照片。每张照片同一类别计 1 张；一张照片可同时计入多个类别。</p>
+          </div>
+        </div>
+        <div id="classStats" class="class-stats" aria-live="polite"><span class="muted small">正在统计…</span></div>
+      </section>
+
+      <section class="admin-grid">
+        <div class="card">
+          <h2>上传照片</h2>
+          <p class="muted small">上传后全部进入公共资源池，待领取标注。支持 JPG / PNG / BMP / WEBP。</p>
+          <label id="dropZone" class="drop-zone" for="fileInput">
+            <div class="drop-icon">⇧</div>
+            <strong>点击选择图片，或把图片拖到这里</strong>
+            <span id="dropHint" class="muted small">支持一次选择多张</span>
+            <input id="fileInput" type="file" accept="image/jpeg,image/png,image/bmp,image/webp,.jpg,.jpeg,.png,.bmp,.webp" multiple hidden>
+          </label>
+          <div id="uploadProgress" class="upload-progress hidden">
+            <div class="bar"><i id="uploadBar"></i></div>
+            <span id="uploadText" class="muted small">准备上传…</span>
+          </div>
+          <div class="danger-zone">
+            <div>
+              <h3>清除资源池</h3>
+              <p class="muted small">永久清除资源池中尚未领取的照片及原图；已领取、已标定和回收池中的照片不受影响，清除后不可恢复。</p>
+            </div>
+            <button id="clearPoolBtn" class="btn danger" type="button">清除资源池</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>标注类别</h2>
+          <p class="muted small">用英文逗号或中文逗号分隔，顺序即类别编号 0、1、2…。修改类别不会改写已有框的编号，请谨慎调整顺序。</p>
+          <div class="inline-form">
+            <input id="classInput" type="text" placeholder="red_piece, white_piece" aria-label="标注类别">
+            <button id="saveClassesBtn" class="btn primary" type="button">保存类别</button>
+          </div>
+          <div class="danger-zone">
+            <div>
+              <h3>重置全部任务</h3>
+              <p class="muted small">把全部照片（包括已标定）放回公共资源池，并清空所有框。适用于清理测试数据后重新分工。</p>
+            </div>
+            <button id="resetPoolBtn" class="btn danger" type="button">全部放回资源池</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title-row">
+          <div>
+            <h2>账号管理</h2>
+            <p class="muted small">标注员只能看到并编辑自己领取的图片。停用账号会将其「未标注」图片放回资源池，其他图片和回收池记录保留。</p>
+          </div>
+        </div>
+        <form id="createUserForm" class="inline-form user-create">
+          <input id="newUsername" type="text" maxlength="24" placeholder="新账号用户名" autocomplete="off" required>
+          <input id="newPassword" type="password" minlength="6" maxlength="128" placeholder="初始密码（至少 6 位）" autocomplete="new-password" required>
+          <select id="newRole" aria-label="账号角色">
+            <option value="annotator">标注员</option>
+            <option value="admin">管理员</option>
+          </select>
+          <button class="btn primary" type="submit">创建账号</button>
+        </form>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead><tr><th>ID</th><th>用户名</th><th>角色</th><th>状态</th><th>未标注</th><th>已标定</th><th>创建时间</th><th>操作</th></tr></thead>
+            <tbody id="usersTable"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title-row">
+          <div>
+            <h2>全部照片</h2>
+            <p class="muted small">查看每张照片当前所在位置和框数量。每次只加载一页。</p>
+          </div>
+          <select id="adminImageFilter" class="select-small" aria-label="按状态筛选照片">
+            <option value="all">全部状态</option>
+            <option value="pool">资源池</option>
+            <option value="unlabeled">个人未标注</option>
+            <option value="labeled">已标定</option>
+            <option value="trashed">回收池</option>
+          </select>
+        </div>
+        <div class="table-scroll tall">
+          <table class="data-table">
+            <thead><tr><th>ID</th><th>文件名</th><th>状态</th><th>框数</th><th>所属 / 原领取账号</th><th>最近更新（本地时间）</th><th>操作</th></tr></thead>
+            <tbody id="adminImagesTable"></tbody>
+          </table>
+        </div>
+        <nav class="admin-pagination" aria-label="全部照片分页">
+          <span id="adminImagesSummary" class="muted small" aria-live="polite">当前显示第 0–0 条，共 0 条</span>
+          <div class="admin-pagination-controls">
+            <label class="page-size-label" for="adminImagePageSize">每页
+              <select id="adminImagePageSize" class="select-small" aria-label="每页显示的照片数量">
+                <option value="20">20 条</option>
+                <option value="50">50 条</option>
+                <option value="100">100 条</option>
+              </select>
+            </label>
+            <button id="adminImagesFirst" class="btn ghost btn-small" type="button" aria-label="第一页" title="第一页">« 首页</button>
+            <button id="adminImagesPrev" class="btn ghost btn-small" type="button" aria-label="上一页">‹ 上一页</button>
+            <span id="adminImagesPage" class="pagination-position" aria-live="polite">第 1 / 1 页</span>
+            <button id="adminImagesNext" class="btn ghost btn-small" type="button" aria-label="下一页">下一页 ›</button>
+            <button id="adminImagesLast" class="btn ghost btn-small" type="button" aria-label="最后一页" title="最后一页">末页 »</button>
+          </div>
+        </nav>
+      </section>
+    </main>
+
+    <!-- 回收池独立页面 -->
+    <main id="trashView" class="admin trash-page hidden">
+      <div class="admin-head">
+        <div>
+          <span class="eyebrow">RECYCLE BIN</span>
+          <h1>回收池</h1>
+          <p class="muted">预览被移入回收池的照片和原有标注，再决定恢复或永久删除。</p>
+        </div>
+        <div class="admin-head-actions">
+          <button id="trashBackBtn" class="btn ghost" type="button">返回管理后台</button>
+          <button id="trashRefreshBtn" class="btn ghost" type="button">刷新回收池</button>
+          <button id="clearTrashBtn" class="btn danger" type="button">清空回收池</button>
+        </div>
+      </div>
+      <section class="trash-summary">
+        <div class="trash-summary-count">
+          <span>待处理照片</span>
+          <strong id="trashPageTotal">0</strong>
+        </div>
+        <p>这里的原图和标注仍保留，但不会出现在公开导出 ZIP 中。“清空回收池”会永久删除这里的全部照片及记录，操作无法撤销。</p>
+      </section>
+      <div id="trashGrid" class="trash-grid" aria-live="polite"></div>
+    </main>
+
+    <!-- 服务可用性监控 -->
+    <main id="monitorView" class="admin monitor-page hidden">
+      <div class="admin-head">
+        <div>
+          <span class="eyebrow">SERVICE HEALTH</span>
+          <h1>服务监控</h1>
+          <p class="muted">以阿里云和局域网两台主机的探针心跳为准，查看实时在线状态与历史可用性。</p>
+        </div>
+        <div class="admin-head-actions monitor-head-actions">
+          <span id="monitorLiveBadge" class="monitor-live"><i></i>实时更新 · 每 5 秒</span>
+          <button id="monitorRefreshBtn" class="btn ghost" type="button">立即刷新</button>
+        </div>
+      </div>
+
+      <section id="monitorHero" class="monitor-hero waiting" aria-live="polite">
+        <div>
+          <span class="eyebrow">OVERALL STATUS</span>
+          <h2 id="monitorHeroTitle">正在读取探针状态…</h2>
+          <p id="monitorHeroCopy" class="muted">请稍候，正在汇总两台主机的最近心跳。</p>
+        </div>
+        <div class="monitor-hero-count">
+          <strong id="monitorOnlineCount">—</strong>
+          <span>台主机在线</span>
+        </div>
+      </section>
+
+      <section id="monitorCards" class="monitor-cards" aria-live="polite" aria-label="主机实时状态"></section>
+
+      <section class="card monitor-history">
+        <div class="monitor-history-head">
+          <div>
+            <h2>过去一段时间的可用性</h2>
+            <p class="muted small">每段颜色代表该时间窗口内的在线覆盖率；只有两台主机同时在线才计入整体可用。</p>
+          </div>
+          <div id="monitorRanges" class="monitor-ranges" role="group" aria-label="历史时间范围">
+            <button class="monitor-range-btn" type="button" data-monitor-range="1h">近 1 小时</button>
+            <button class="monitor-range-btn" type="button" data-monitor-range="6h">近 6 小时</button>
+            <button class="monitor-range-btn active" type="button" data-monitor-range="24h">近 24 小时</button>
+            <button class="monitor-range-btn" type="button" data-monitor-range="7d">近 7 天</button>
+            <button class="monitor-range-btn" type="button" data-monitor-range="30d">近 30 天</button>
+          </div>
+        </div>
+        <div id="monitorHistory" class="monitor-history-body" aria-live="polite">
+          <div class="monitor-empty">正在加载历史可用性…</div>
+        </div>
+        <div class="monitor-legend" aria-label="时间线图例">
+          <span><i class="online"></i>在线</span>
+          <span><i class="partial"></i>部分时间在线</span>
+          <span><i class="offline"></i>离线</span>
+          <span><i class="unknown"></i>尚未监测</span>
+        </div>
+        <p id="monitorNote" class="monitor-note"></p>
+      </section>
+    </main>
+  </div>
+
+  <!-- 回收池原图与标注预览 -->
+  <div id="trashPreviewModal" class="trash-preview-modal hidden">
+    <section class="trash-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="trashPreviewTitle">
+      <div class="trash-preview-head">
+        <div>
+          <span class="eyebrow">RECYCLE BIN PREVIEW</span>
+          <h2 id="trashPreviewTitle">照片预览</h2>
+        </div>
+        <button id="trashPreviewClose" class="btn ghost small" type="button">关闭</button>
+      </div>
+      <div id="trashPreviewStage" class="trash-preview-stage">
+        <span class="preview-loading">正在加载…</span>
+      </div>
+      <div class="trash-preview-foot">
+        <span id="trashPreviewMeta" class="muted small"></span>
+        <button id="trashPreviewDelete" class="btn danger" type="button">永久删除</button>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
