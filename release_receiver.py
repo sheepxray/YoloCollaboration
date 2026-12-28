@@ -164,6 +164,18 @@ class ReleaseReceiver:
     def _run_gh(self, args: list[str], timeout: int | None = None):
         env = os.environ.copy()
         env.update({"GH_PROMPT_DISABLED": "1", "NO_COLOR": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PAGER": "cat"})
+        # In direct mode Windows reads its dedicated, ACL-protected token here.
+        # The token is passed only through the child environment, never argv/logs.
+        token_file = self.config.get("github_token_file")
+        if token_file:
+            try:
+                token = Path(str(token_file)).read_text(encoding="utf-8-sig").strip()
+            except OSError:
+                raise RetryableError("GitHub 直传凭据不可读") from None
+            if not token:
+                raise RetryableError("GitHub 直传凭据为空")
+            env.pop("GITHUB_ENTERPRISE_TOKEN", None)
+            env["GH_TOKEN"] = token
         try:
             return subprocess.run(
                 [self.gh] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -355,6 +367,16 @@ class ReleaseReceiver:
                 release = self._view_release(tag)
             if release is None or not self._asset_ok(release, asset, size):
                 raise RetryableError("GitHub 资产校验失败：远端文件名或大小与发布包不一致")
+            if release.get("isDraft"):
+                # A direct-upload attempt may have created this draft before it
+                # failed. Finishing the asset upload alone does not publish it.
+                self._gh_upload(
+                    ["release", "edit", tag, "--repo", self.repository, "--draft=false"],
+                    "发布草稿 Release ",
+                )
+                release = self._view_release(tag)
+            if release is None or not self._asset_ok(release, asset, size) or release.get("isDraft"):
+                raise RetryableError("GitHub Release 尚未正式发布或资产校验失败")
             url = str(release.get("url") or "")
             expected_prefix = "https://github.com/%s/releases/tag/" % self.repository
             if not url.startswith(expected_prefix):

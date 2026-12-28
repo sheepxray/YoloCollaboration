@@ -15,7 +15,7 @@
   - 管理员可预览、恢复或永久删除回收池照片，也可一次清空回收池。
   - 「清除资源池」只清理尚未领取的照片；「全部放回资源池」会清空全部现有标注框，管理台会明确二次确认。
 - **类别与统计**：管理员可配置类别列表和顺序；按类别统计有效标注的图片数、框数及占比。一张图可同时计入多个已存在的类别。
-- **数据集打包与 Release 发布**：在标注服务器后台生成只包含有效已标定图片的快照包，经 frp 文件上传链路发送到独立的发布主机；发布主机校验 ZIP 与清单后，由本机 GitHub CLI 创建 GitHub Release。软删除、未标定和空框不计入数据集。
+- **数据集打包与 Release 发布**：在标注服务器后台生成只包含有效已标定图片的快照包，优先由标注服务器直接用 GitHub CLI 上传并创建 Release；直传失败时保留同一数据包，自动经 frp 文件链路转交发布主机校验并继续发布。软删除、未标定和空框不计入数据集。
 - **大列表体验**：管理台「全部照片」由服务端分页和状态筛选，默认每页 50 条，可切换每页数量；统计数字不受当前页影响。
 - **大批量上传**：浏览器按文件数和字节数自动分批上传，后台逐张校验图片内容与大小。
 - **服务监控**：可选的站内监控页和 Cloudflare Workers + D1 独立可用性监控。
@@ -39,7 +39,7 @@ YoloCollaboration/
 ├─ relocatable_*.py             可迁移部署适配与进程入口
 ├─ service_wsgi_entry.py        Windows 打包服务适配参考（可选）
 ├─ release_pipeline.py          打包队列、磁盘快照、发布主机传输与任务状态
-├─ release_receiver.py          frp 发布主机上的校验与 GitHub CLI 发布接收器
+├─ release_receiver.py          校验与幂等 GitHub Release 发布器（直传与 frp 回退共用）
 ├─ cloudflare_monitor/          Worker + D1 + 静态监控页 + 上报探针/中继
 └─ aliyun_tunnel/               Windows 计划任务与反向 SSH 隧道示例
 ```
@@ -91,6 +91,8 @@ python run_local.py
 | `YOLO_RELEASE_USER` / `YOLO_RELEASE_REMOTE_ROOT` | `shwx52` / `C:/ProgramData/YoloRelease` | 发布主机账号与接收目录 |
 | `YOLO_RELEASE_IDENTITY` / `YOLO_RELEASE_KNOWN_HOSTS` | 未配置 | 只用于发布主机的 SSH 私钥与固定主机指纹文件 |
 | `YOLO_RELEASE_SCP` | Windows OpenSSH `scp.exe` | 上传可执行文件；其他系统可改为 PATH 中的 `scp` |
+| `YOLO_GITHUB_DIRECT` | `0` | 设为 `1` 时优先从标注服务器直传 GitHub；失败自动回退 frp |
+| `YOLO_GH_PATH` / `YOLO_GH_TOKEN_FILE` | 见下方直传部署 | 本机 `gh.exe` 与 ACL 保护的令牌文件，仅由后台子进程读取 |
 
 如果使用已有的 `/collaboration/` 子路径反向代理，可参考 `collab_service.py` 的受限入口适配，或使用兼容该前缀的服务器入口；根路径本地运行不需要额外前缀或代理。
 
@@ -100,7 +102,7 @@ python run_local.py
 2. 标注员登录 →「标注工作台」→ 选择领取数量 → 领取图片 → 画框并保存。
 3. 对误领、质量不佳或需要重做的图片，标注员可将其移入回收池，避免继续出现在私人列表和导出中。
 4. 管理员在「回收池」查看原图、标注框、原领取者和回收操作人，再决定恢复或永久删除。
-5. 管理员点击「打包并发布 Release」，后台生成有效已标定数据的快照并通过 frp 上传，发布主机校验后自动上传到 GitHub Release。软删除、未标定和回收池照片均不在快照内。
+5. 管理员点击「打包并发布 Release」，后台生成有效已标定数据的快照并优先从标注服务器直传 GitHub；直传失败会自动切到 frp 备用线路。最终均上传到 GitHub Release，软删除、未标定和回收池照片不在快照内。
 6. 管理员可配置监控账号提供的只读探针令牌后查看「服务监控」，或仅使用独立的 Cloudflare 状态页。
 
 ## 测试与质量检查
@@ -166,11 +168,12 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 
 ### 打包文件上传与 GitHub Release
 
-发布链路把“标注”和“发布凭据”分开：
+发布链路优先直传，并把“标注数据”和“发布凭据”分开：
 
 1. 标注服务器在磁盘生成已标定数据的 ZIP 与 SHA-256 清单；浏览器只提交任务、轮询进度，不在浏览器内存中同步打包。
-2. 标注服务器通过专用 SSH 密钥把 ZIP 和清单上传到 frp 发布主机的接收目录。这里的 frp 主机与 SSH 入口是**文件上传链路**，GitHub Release 的实际创建与资产上传也在该发布主机执行。
-3. 发布主机的 `release_receiver.py` 校验清单、ZIP 完整性与内容后，使用该主机自己的 `gh` 登录态和 `config.json` 中的目标仓库调用 GitHub CLI；发布成功后把结果写回状态，标注站轮询到结果并显示 Release 链接。
+2. `github_direct_enabled=true` 时，标注服务器用专用 `gh.exe` 和受限令牌文件直接校验并上传 GitHub Release。令牌只通过子进程环境变量传递，不进入源码、配置接口、URL、命令行或日志。任务状态显示 `uploading / direct`。
+3. 直传遇到网络、凭据、CLI、超时（默认 600 秒）或上传中断等失败时，记录精简的 `direct_error`，自动把同一 ZIP 经专用 SSH 密钥发送到 frp 主机的接收目录，状态切到 `transferring / frp`。若直传已创建 Release 但资产未完成，frp 端用任务标记识别自己的 Release 并通过 `gh release upload --clobber` 续传；资产补齐后若 Release 仍是草稿，再显式正式发布并复核状态和链接，不创建第二个 Release。
+4. frp 接收端的 `release_receiver.py` 校验清单、ZIP 与 SHA-256 后发布并写回状态，标注站轮询到最终链接。Windows 直传与 frp 回退共用同一幂等发布核心和发布说明标记。
 
 标注服务器的 `release_config.json` 示例（实际私钥、指纹与 GitHub 凭据不要提交）：
 
@@ -183,11 +186,15 @@ Get-ChildItem .\test_*.py | ForEach-Object {
   "frp_user": "release-user",
   "remote_root": "C:/ProgramData/YoloRelease",
   "identity_file": "C:/path/to/dedicated_release_key",
-  "known_hosts_file": "C:/path/to/pinned_known_hosts"
+  "known_hosts_file": "C:/path/to/pinned_known_hosts",
+  "github_direct_enabled": true,
+  "gh_path": "C:/ProgramData/YoloCollaboration/release-transport/gh.exe",
+  "github_token_file": "C:/ProgramData/YoloCollaboration/release-transport/github_token",
+  "github_timeout_seconds": 600
 }
 ```
 
-发布主机的接收器以独立进程运行，例如 `python release_receiver.py --root C:/ProgramData/YoloRelease --loop --interval 2`；其 `config.json` 包含 `repository`、`gh_path`、重试次数与超时。接收目录为 `incoming/`、`ready/`、`status/`、`published/`、`processed/`、`rejected/` 和 `logs/`。接收器支持 `once`、`status <job_id>`、`check` 子命令。两端建议均以专用低权限账号和受 ACL 保护的目录运行；不要复用登录密码。
+Windows 直传部署：将官方 `gh.exe` 与最小权限的细粒度 GitHub 令牌分别保存到仅 `SYSTEM` / `Administrators` 可读写的专用目录；令牌文件不要带扩展名推测的文档关联或提交到 Git。没有本地 `gh` 登录态也可运行，因为服务会显式设置 `GH_TOKEN`。回退用的 frp 主机仍独立运行接收器，例如 `python release_receiver.py --root C:/ProgramData/YoloRelease --loop --interval 2`；其 `config.json` 包含 `repository`、`gh_path`、重试次数与超时，或由该主机的 `gh` 登录态提供发布凭据。接收目录为 `incoming/`、`ready/`、`status/`、`published/`、`processed/`、`rejected/` 和 `logs/`。接收器支持 `once`、`status <job_id>`、`check` 子命令。两端均应以专用低权限账号和受 ACL 保护的目录运行；不要复用登录密码。
 
 ## 技术说明与边界
 

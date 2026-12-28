@@ -2,12 +2,15 @@
 # -*- coding: utf-8 -*-
 """Disk-backed dataset packaging and automatic GitHub Release publishing.
 
-The web process packages a consistent labeled snapshot to disk, then a worker
-uploads the finished archive and its manifest to a separate Windows host over
-SCP/SSH. A small receiver on that host performs the GitHub CLI upload.
+The web process packages a consistent labeled snapshot to disk. Its worker then
+prefers to publish directly from the annotation server using GitHub CLI. If
+that route fails (network, credential, CLI or upload error), the same finished
+archive and manifest fall back to the existing SCP/SSH receiver on the frp host.
+ReleaseReceiver's idempotent marker logic safely resumes a partially-created
+Release on the fallback host.
 
-This module intentionally contains no credentials. SSH uses a dedicated key
-and a pinned known_hosts file; GitHub credentials belong only to the receiver.
+No credential is embedded in this module. The optional Windows token file is
+ACL-protected and is exposed only through the gh child process environment.
 """
 from __future__ import annotations
 
@@ -31,12 +34,13 @@ JOB_RE = re.compile(r"^rel-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$")
 TAG_RE = re.compile(r"^dataset-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
 ASSET_RE = re.compile(r"^yolo_labeled_[0-9]{8}_[0-9]{6}_[a-f0-9]{8}\.zip$")
 TERMINAL = {"published", "failed"}
-ACTIVE = {"queued", "packaging", "packaged", "transferring", "awaiting_release"}
+ACTIVE = {"queued", "packaging", "packaged", "uploading", "transferring", "awaiting_release"}
 LOCAL_STAGES = {
     "queued": "等待后台任务",
     "packaging": "正在打包",
     "packaged": "打包完成",
-    "transferring": "正在发送到发布主机",
+    "uploading": "正在从标注服务器直传 GitHub",
+    "transferring": "正在改用 FRP 备用线路发布",
     "awaiting_release": "等待 GitHub Release 发布",
     "published": "已发布",
     "failed": "发布失败",
@@ -70,7 +74,17 @@ def atomic_write_json(path: Path, data: dict) -> None:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temp, path)
+        # The admin browser and worker read status concurrently. Windows file
+        # sharing can briefly reject ReplaceFile with WinError 5/32; retry the
+        # atomic rename instead of reporting a spurious publishing failure.
+        for attempt in range(25):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError:
+                if attempt == 24:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     finally:
         try:
             temp.unlink()
@@ -180,7 +194,47 @@ class ReleaseClient:
             try:
                 temp.unlink()
             except FileNotFoundError:
-                pass
+                    pass
+
+
+class DirectGitHubPublisher:
+    """Publish a finished archive from this Windows host with authenticated gh.
+
+    Reuse the receiver's tested create/verify/resume logic against a private
+    per-job scratch root. The durable package in the release directory is never
+    moved or modified, so a failed direct attempt can still fall back to frp.
+    """
+
+    def __init__(self, config: dict, root: Path, gh_runner=None):
+        self.config = config
+        self.root = Path(root)
+        self.gh_runner = gh_runner
+
+    def publish(self, package: Path, manifest: dict) -> dict:
+        from release_receiver import ReleaseReceiver
+
+        incoming = self.root / "incoming"
+        incoming.mkdir(parents=True, exist_ok=True)
+        archive = incoming / manifest["asset_name"]
+        try:
+            os.link(package, archive)
+        except OSError:
+            shutil.copy2(package, archive)
+        atomic_write_json(self.root / "ready" / (manifest["job_id"] + ".ready"), manifest)
+        receiver_config = {
+            "repository": self.config.get("repository", ""),
+            "gh_path": str(self.config.get("gh_path") or "gh"),
+            "github_token_file": str(self.config.get("github_token_file") or ""),
+            "max_attempts": 1,
+            "retry_delay_seconds": 0,
+            "gh_timeout_seconds": max(30, int(self.config.get("github_timeout_seconds", 600))),
+        }
+        receiver = ReleaseReceiver(self.root, receiver_config, gh_runner=self.gh_runner)
+        receiver.run_once()
+        status = read_json(self.root / "status" / (manifest["job_id"] + ".json")) or {}
+        if status.get("status") == "published" and status.get("release_url"):
+            return status
+        raise RuntimeError("GitHub CLI 未能完成发布：" + clean_error(status.get("error") or "未返回发布结果", 420))
 
 
 class ReleaseManager:
@@ -191,6 +245,7 @@ class ReleaseManager:
         self.upload_lock = upload_lock
         self.enabled = bool(config.get("enabled", False))
         self.repository = str(config.get("repository") or "")
+        self.direct_enabled = bool(config.get("github_direct_enabled", False))
         self.root = Path(config["root"])
         self.state_dir = self.root / "state"
         self.work_root = self.root / "work"
@@ -239,8 +294,14 @@ class ReleaseManager:
         for path in self.state_dir.glob("rel-*.json"):
             job = read_json(path)
             if job and JOB_RE.fullmatch(str(job.get("job_id", ""))):
-                candidates.append((str(job.get("created_at", "")), job))
-        return max(candidates, key=lambda item: (item[0], item[1].get("job_id", "")))[1] if candidates else None
+                try:
+                    written_ns = path.stat().st_mtime_ns
+                except OSError:
+                    written_ns = 0
+                candidates.append((str(job.get("created_at", "")), written_ns, job))
+        # created_at has whole-second precision; file write order breaks ties
+        # when a fast direct upload is followed immediately by another release.
+        return max(candidates, key=lambda item: (item[0], item[1], item[2].get("job_id", "")))[2] if candidates else None
 
     def active_job(self) -> dict | None:
         job = self.latest()
@@ -289,7 +350,8 @@ class ReleaseManager:
                 "progress": {"phase": "queued", "current": 0, "total": count, "percent": 0},
                 "image_count": 0, "box_count": 0, "class_count": 0,
                 "size": 0, "sha256": "", "release_url": "", "error": "",
-                "remote_status": "",
+                "remote_status": "", "upload_route": "direct" if self.direct_enabled else "frp",
+                "direct_error": "",
             }
             atomic_write_json(self.state_dir / (job_id + ".json"), job)
         threading.Thread(target=self._run_job, args=(job_id,), daemon=True).start()
@@ -302,7 +364,7 @@ class ReleaseManager:
         stage_dir = self.work_root / job_id
         try:
             job = self._package(job_id, stage_dir)
-            self._transfer(job_id, job, stage_dir)
+            self._publish(job_id, job, stage_dir)
         except Exception as exc:
             self._write(job_id, status="failed", error=clean_error(exc), progress={"phase": "failed", "current": 0, "total": 0, "percent": 0})
         finally:
@@ -431,18 +493,46 @@ class ReleaseManager:
             progress={"phase": "packaged", "current": total, "total": total, "percent": 100},
         )
 
-    def _transfer(self, job_id: str, job: dict, stage_dir: Path) -> None:
-        manifest = {
-            "schema": 1, "job_id": job_id, "asset_name": job["asset_name"], "tag": job["tag"],
+    def _manifest(self, job: dict) -> dict:
+        return {
+            "schema": 1, "job_id": job["job_id"], "asset_name": job["asset_name"], "tag": job["tag"],
             "repository": self.repository, "sha256": job["sha256"], "size": job["size"],
             "image_count": job["image_count"], "box_count": job["box_count"],
             "class_count": job["class_count"], "created_at": job["created_at"],
         }
+
+    def _publish(self, job_id: str, job: dict, stage_dir: Path) -> None:
+        """Try Windows direct upload first; only a failed attempt reaches frp."""
+        manifest = self._manifest(job)
+        if self.direct_enabled:
+            direct_root = stage_dir / "github-direct"
+            self._write(job_id, status="uploading", upload_route="direct", upload_attempt=1,
+                        direct_error="", progress={"phase": "direct_upload", "current": 0, "total": 1, "percent": 100})
+            try:
+                published = DirectGitHubPublisher(self.config, direct_root).publish(Path(job["package"]), manifest)
+            except Exception as exc:
+                fallback_reason = clean_error(exc, 600)
+                self._write(job_id, upload_route="frp", direct_error=fallback_reason)
+            else:
+                self._write(
+                    job_id, status="published", upload_route="direct", direct_error="",
+                    release_url=str(published["release_url"]),
+                    published_at=published.get("published_at") or utc_now(),
+                    error="", progress={"phase": "published", "current": 1, "total": 1, "percent": 100},
+                )
+                shutil.rmtree(self.work_root / job_id, ignore_errors=True)
+                self._prune_packages()
+                return
+            finally:
+                shutil.rmtree(direct_root, ignore_errors=True)
+        self._transfer_frp(job_id, job, stage_dir, manifest)
+
+    def _transfer_frp(self, job_id: str, job: dict, stage_dir: Path, manifest: dict) -> None:
         config = dict(self.config)
         config["work_dir"] = str(stage_dir)
         client = ReleaseClient(config)
         for attempt in range(1, self.retries + 1):
-            self._write(job_id, status="transferring", transfer_attempt=attempt,
+            self._write(job_id, status="transferring", upload_route="frp", transfer_attempt=attempt,
                         progress={"phase": "upload", "current": 0, "total": 1, "percent": 100})
             try:
                 client.upload(Path(job["package"]), manifest)
@@ -514,4 +604,5 @@ def public_release_config(config: dict) -> dict:
         "enabled": bool(config.get("enabled")),
         "repository": str(config.get("repository") or ""),
         "frp_host": str(config.get("frp_host") or ""),
+        "direct_enabled": bool(config.get("github_direct_enabled", False)),
     }

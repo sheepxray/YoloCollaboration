@@ -408,6 +408,10 @@ def create_app(
         "transfer_retries": 3,
         "remote_poll_seconds": 5,
         "remote_timeout_seconds": 6 * 3600,
+        "github_direct_enabled": os.environ.get("YOLO_GITHUB_DIRECT", "0") == "1",
+        "gh_path": os.environ.get("YOLO_GH_PATH", r"C:\ProgramData\YoloCollaboration\release-transport\gh.exe"),
+        "github_token_file": os.environ.get("YOLO_GH_TOKEN_FILE", r"C:\ProgramData\YoloCollaboration\release-transport\github_token"),
+        "github_timeout_seconds": int(os.environ.get("YOLO_GITHUB_TIMEOUT_SECONDS", "600")),
     }
     saved_release = read_json(Path(os.environ.get("YOLO_RELEASE_CONFIG", str(data / "release_config.json")))) or {}
     if isinstance(saved_release, dict):
@@ -1468,6 +1472,7 @@ def register_routes(app: Flask) -> None:
             "repository", "tag", "asset_name", "progress", "image_count", "box_count",
             "class_count", "size", "sha256", "release_url", "error", "remote_status",
             "remote_attempt", "transfer_attempt", "published_at",
+            "upload_route", "upload_attempt", "direct_error",
         )
         return {key: job.get(key) for key in allowed if key in job}
 

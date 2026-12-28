@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -34,10 +35,13 @@ class FakeGh:
         self.releases = {}
         self.create_calls = 0
         self.upload_calls = 0
+        self.publish_calls = 0
+        self.seen_tokens = []
         self.fail_create_after_commit = False
         self.repo = "sheepxray/YoloCollaboration"
 
     def __call__(self, args, timeout):
+        self.seen_tokens.append(os.environ.get("GH_TOKEN"))
         if args[:2] == ["release", "view"]:
             tag = args[2]
             release = self.releases.get(tag)
@@ -68,6 +72,14 @@ class FakeGh:
             assert "--clobber" in args
             self.releases[tag]["assets"] = [{"name": path.name, "size": path.stat().st_size, "state": "uploaded"}]
             return proc(stdout="uploaded")
+        if args[:2] == ["release", "edit"]:
+            self.publish_calls += 1
+            tag = args[2]
+            assert "--draft=false" in args
+            release = self.releases[tag]
+            release["isDraft"] = False
+            release["url"] = f"https://github.com/{self.repo}/releases/tag/{tag}"
+            return proc(stdout=release["url"])
         raise AssertionError("unexpected gh invocation: " + repr(args))
 
 
@@ -248,6 +260,24 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-test-", ignore_cleanup_err
     assert repaired["published"] == 1 and fake_gh.create_calls == 2 and fake_gh.upload_calls == 1
     assert read_json(remote / "status" / (manifest2["job_id"] + ".json"))["status"] == "published"
 
+    # A draft left by an interrupted direct upload must be explicitly published
+    # after FRP repairs the asset; uploaded bytes alone do not publish it.
+    manifest2b = dict(manifest2)
+    suffix2b = "4567cdef"
+    manifest2b.update(job_id=f"rel-{stamp}-{suffix2b}", tag=f"dataset-{stamp2}-{suffix2b}", asset_name=f"yolo_labeled_{stamp2.replace('-', '_')}_{suffix2b}.zip")
+    original_bytes = published_archive.read_bytes()
+    (remote / "incoming" / manifest2b["asset_name"]).write_bytes(original_bytes)
+    atomic_write_json(remote / "ready" / (manifest2b["job_id"] + ".ready"), manifest2b)
+    fake_gh.releases[manifest2b["tag"]] = {
+        "url": f"https://github.com/{fake_gh.repo}/releases/tag/untagged-recovery", "isDraft": True,
+        "body": receiver._notes(manifest2b), "assets": [{"name": manifest2b["asset_name"], "size": len(original_bytes), "state": "uploaded"}],
+    }
+    draft_result = receiver.run_once()
+    assert draft_result["published"] == 1 and fake_gh.publish_calls == 1
+    repaired_draft = read_json(remote / "status" / (manifest2b["job_id"] + ".json"))
+    assert repaired_draft["status"] == "published" and repaired_draft["release_url"].endswith("/" + manifest2b["tag"])
+    assert fake_gh.releases[manifest2b["tag"]]["isDraft"] is False
+
     # Corrupt bytes never reach gh, and a single allowed attempt is rejected.
     root_bad = root / "bad-receiver"
     gh_bad = FakeGh()
@@ -263,6 +293,79 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-test-", ignore_cleanup_err
     assert gh_bad.create_calls == 0
     assert (root_bad / "rejected" / (manifest3["job_id"] + ".ready")).is_file()
 
+    def wait_status(expected, timeout=15):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            current = manager.latest()
+            if current and current["status"] == expected:
+                return current
+            time.sleep(0.05)
+        raise AssertionError("release did not reach %r: %r" % (expected, manager.latest()))
+
+    # New default: Windows publishes directly with its own protected token.
+    token_file = root / "github-token-fixture"; token = "fixture-token-never-print"
+    token_file.write_text(token + "\n", encoding="utf-8")
+    manager.config.update(github_direct_enabled=True, github_token_file=str(token_file), gh_path=str(identity))
+    manager.direct_enabled = True
+    saved_publisher = release_pipeline.DirectGitHubPublisher
+    try:
+        success_gh = FakeGh()
+        release_pipeline.DirectGitHubPublisher = lambda config, direct_root: saved_publisher(config, direct_root, gh_runner=success_gh)
+        started_direct = post("/api/admin/releases")
+        assert started_direct.status_code == 202, started_direct.get_json()
+        direct_job = started_direct.get_json()["job"]
+        assert direct_job["upload_route"] == "direct"
+        final_direct = wait_status("published")
+        assert final_direct["job_id"] == direct_job["job_id"] and final_direct["upload_route"] == "direct"
+        assert final_direct["release_url"] == f"https://github.com/sheepxray/YoloCollaboration/releases/tag/{final_direct['tag']}"
+        assert final_direct["direct_error"] == "" and final_direct["error"] == ""
+        assert len(transport_calls) == 1, "direct success must not contact the frp transport"
+        assert success_gh.create_calls == 1 and success_gh.upload_calls == 0
+        assert "github_token_file" not in admin.get("/api/admin/releases").get_json()["config"]
+        assert not (Path(app.config["DATA_DIR"]) / "releases" / "work" / direct_job["job_id"]).exists()
+
+        # A timeout after GitHub created the Release is a real failure of the
+        # direct attempt. The same archive must fall back to frp and repair the
+        # job's partial Release by marker + --clobber, without a duplicate tag.
+        fallback_gh = FakeGh(); fallback_gh.fail_create_after_commit = True
+        release_pipeline.DirectGitHubPublisher = lambda config, direct_root: saved_publisher(config, direct_root, gh_runner=fallback_gh)
+        started_fallback = post("/api/admin/releases")
+        assert started_fallback.status_code == 202, started_fallback.get_json()
+        fallback_job = started_fallback.get_json()["job"]
+        awaiting = wait_status("awaiting_release")
+        assert awaiting["job_id"] == fallback_job["job_id"] and awaiting["upload_route"] == "frp"
+        assert "GitHub CLI 未能完成发布" in awaiting["direct_error"]
+        assert len(transport_calls) == 2, "failed direct attempt must use the frp transport"
+        assert fallback_gh.create_calls == 1 and fallback_gh.upload_calls == 0
+        assert token not in json.dumps(admin.get("/api/admin/releases").get_json())
+        frp_receiver = ReleaseReceiver(remote, {"repository": "sheepxray/YoloCollaboration", "gh_path": str(identity), "max_attempts": 1, "retry_delay_seconds": 0, "github_token_file": str(token_file)}, gh_runner=fallback_gh)
+        assert frp_receiver.run_once()["published"] == 1
+        final_fallback = wait_status("published")
+        assert final_fallback["job_id"] == fallback_job["job_id"] and final_fallback["upload_route"] == "frp"
+        assert final_fallback["release_url"] == f"https://github.com/sheepxray/YoloCollaboration/releases/tag/{fallback_job['tag']}"
+        assert final_fallback["direct_error"] and final_fallback["error"] == ""
+        assert fallback_gh.create_calls == 1 and fallback_gh.upload_calls == 1
+        republished = fallback_gh.releases[fallback_job["tag"]]
+        assert republished["assets"][0]["name"] == fallback_job["asset_name"] and republished["assets"][0]["state"] == "uploaded"
+
+        # The actual subprocess adapter receives the token via GH_TOKEN only.
+        import release_receiver
+        captured = {}
+        real_run = release_receiver.subprocess.run
+        def capture_run(cmd, **kwargs):
+            captured.update(cmd=cmd, **kwargs)
+            return proc(stdout="Logged in")
+        release_receiver.subprocess.run = capture_run
+        try:
+            env_receiver = ReleaseReceiver(root / "env-receiver", {"repository": "sheepxray/YoloCollaboration", "gh_path": str(identity), "github_token_file": str(token_file)})
+            assert env_receiver._run_gh(["auth", "status"]).returncode == 0
+        finally:
+            release_receiver.subprocess.run = real_run
+        assert captured["env"]["GH_TOKEN"] == token and "GITHUB_ENTERPRISE_TOKEN" not in captured["env"]
+        assert token not in repr(captured["cmd"]) and captured["env"]["GH_PROMPT_DISABLED"] == "1"
+    finally:
+        release_pipeline.DirectGitHubPublisher = saved_publisher
+
     # Non-blocking process lock protects a running scan from a second invocation.
     with SingleInstanceLock(root / "single.lock"):
         try:
@@ -271,4 +374,4 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-test-", ignore_cleanup_err
         except BlockingIOError:
             pass
 
-print("release snapshot, SCP-style upload, receiver retry/idempotence, auth and lock OK")
+print("release snapshot, direct GitHub upload, frp fallback/resume, receiver retry/idempotence, auth and lock OK")

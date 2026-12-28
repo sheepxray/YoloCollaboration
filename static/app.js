@@ -1568,7 +1568,7 @@ async function uploadFiles(fileList) {
 
 /* The release worker lives on the annotation server; the browser only sends
    a small start request and polls progress. No archive is downloaded here. */
-const RELEASE_ACTIVE = ['queued', 'packaging', 'packaged', 'transferring', 'awaiting_release'];
+const RELEASE_ACTIVE = ['queued', 'packaging', 'packaged', 'uploading', 'transferring', 'awaiting_release'];
 const RELEASE_REMOTE_LABELS = {
   received: '数据包已送达发布主机，等待校验',
   verifying: '发布主机正在校验数据包',
@@ -1631,19 +1631,25 @@ function renderReleasePanel() {
     if (job.class_count > 0) chips.push('<span class="release-chip"><b>' + job.class_count + '</b> 个类别</span>');
     if (job.size > 0) chips.push('<span class="release-chip">数据包 <b>' + releaseSize(job.size) + '</b></span>');
     if (job.tag) chips.push('<span class="release-chip">标签 <b>' + esc(job.tag) + '</b></span>');
+    if (job.upload_route === 'direct' && !published) chips.push('<span class="release-chip"><b>Windows 直传 GitHub</b></span>');
+    if (job.upload_route === 'frp' && job.direct_error) chips.push('<span class="release-chip"><b>' + (published ? 'FRP 回退发布成功' : 'FRP 备用线路') + '</b></span>');
     if (job.release_url) chips.push('<span class="release-chip"><b>' + (published ? '已发布到 GitHub' : '远端处理中') + '</b></span>');
     const when = releaseTime(job.published_at || job.updated_at);
     if (when) chips.push('<span class="release-chip">' + (published ? '发布时间' : '最近更新') + ' <b>' + esc(when) + '</b></span>');
   }
   $('#releaseMeta').innerHTML = chips.join('');
   const err = $('#releaseError');
-  err.classList.toggle('hidden', !failed && !(cfg && !cfg.enabled));
-  err.textContent = failed ? (job.error || '后台打包发布失败，请查看服务日志') : (cfg && !cfg.enabled ? '自动发布尚未启用，请联系管理员配置 SSH 发布凭据和 GitHub CLI 接收器。' : '');
+  const fallbackNote = job && job.direct_error && job.upload_route === 'frp'
+    ? '直传未成功，已自动改用 FRP 备用线路：' + job.direct_error : '';
+  err.classList.toggle('hidden', !failed && !fallbackNote && !(cfg && !cfg.enabled));
+  err.textContent = failed ? (job.error || '后台打包发布失败，请查看服务日志') : (fallbackNote || (cfg && !cfg.enabled ? '自动发布尚未启用，请联系管理员配置 GitHub 发布凭据或备用线路。' : ''));
 
   const dest = $('#releaseDestination');
   const repo = (cfg && cfg.repository) || 'sheepxray/YoloCollaboration';
   dest.textContent = cfg && cfg.enabled
-    ? '打包位置 192.168.3.25 → SSH 发布主机 ' + (cfg.frp_host || 'frp-six.com') + ' → ' + repo
+    ? (cfg.direct_enabled
+      ? '打包位置 192.168.3.25 → 优先直传 GitHub ' + repo + '（失败自动改用 FRP）'
+      : '打包位置 192.168.3.25 → SSH 发布主机 ' + (cfg.frp_host || 'frp-six.com') + ' → ' + repo)
     : '目标仓库 ' + repo + ' · 自动发布尚未启用';
   const link = $('#releaseLink');
   const validLink = published && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(job.release_url || '');
@@ -1657,7 +1663,7 @@ function renderReleasePanel() {
     btn.textContent = !cfg ? '读取发布配置…' : busy ? '正在打包发布…' : failed ? '重新打包并发布' : published ? '再次打包并发布' : '打包并发布 Release';
     btn.title = btn.disabled && !busy
       ? (!cfg || !cfg.enabled ? '自动发布尚未启用' : '当前没有已标定照片')
-      : '在服务器后台打包，并自动发布到 GitHub Release';
+      : '在标注服务器后台打包，优先从本机直传 GitHub，失败自动改用 FRP 备用线路';
   }
 }
 
@@ -1700,7 +1706,10 @@ async function exportZip() {
   const count = Number((S.admin && S.admin.stats && S.admin.stats.labeled) || 0);
   if (!count) { toast('当前没有已标定照片，无法打包发布'); return; }
   const repo = cfg.repository || 'sheepxray/YoloCollaboration';
-  if (!confirm('立即打包当前 ' + count + ' 张已标定照片并发布到 GitHub Release？\n\n打包会在 192.168.3.25 后台进行，完成后自动发送到 ' + (cfg.frp_host || 'frp-six.com') + '，由发布主机推送到 ' + repo + '。\n\n此次快照只包含点击时已标定且未进入回收池的数据；之后的修改不会进入本包。')) return;
+  const routeNote = cfg.direct_enabled
+    ? '打包会在 192.168.3.25 后台进行，完成后优先从本机直传 ' + repo + '；若直传失败，自动改用 FRP 备用线路发布。'
+    : '打包会在 192.168.3.25 后台进行，完成后自动发送到 ' + (cfg.frp_host || 'frp-six.com') + '，由发布主机推送到 ' + repo + '。';
+  if (!confirm('立即打包当前 ' + count + ' 张已标定照片并发布到 GitHub Release？\n\n' + routeNote + '\n\n此次快照只包含点击时已标定且未进入回收池的数据；之后的修改不会进入本包。')) return;
   S.releaseSubmitting = true;
   renderReleasePanel();
   try {
