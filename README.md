@@ -15,11 +15,11 @@
   - 管理员可预览、恢复或永久删除回收池照片，也可一次清空回收池。
   - 「清除资源池」只清理尚未领取的照片；「全部放回资源池」会清空全部现有标注框，管理台会明确二次确认。
 - **类别与统计**：管理员可配置类别列表和顺序；按类别统计有效标注的图片数、框数及占比。一张图可同时计入多个已存在的类别。
-- **数据集打包与三种输出方式**：管理后台并列提供「直传 GitHub」「经 FRP 发布」「打包下载 ZIP」。在标注服务器后台生成只包含有效已标定图片的快照包；直传失败时保留同一数据包并自动经 frp 发布，也可以确认后强制走 FRP，或只打包到服务器供浏览器下载。软删除、未标定和空框不计入数据集。
+- **数据集打包与三种输出方式**：管理后台并列提供「发布到 GitHub（FRP 优先）」「仅经 FRP 发布」「打包下载 ZIP」。在 ChromeBook 后台生成只包含有效已标定图片的快照包；默认先经 FRP 发送到 Home 发布节点上传 GitHub，失败时自动由 ChromeBook 直传兜底，也可以确认后只走 FRP，或只打包到服务器供浏览器下载。软删除、未标定和空框不计入数据集。
 - **大列表体验**：管理台「全部照片」由服务端分页和状态筛选，默认每页 50 条，可切换每页数量；统计数字不受当前页影响。
 - **大批量上传**：浏览器按文件数和字节数自动分批上传，后台逐张校验图片内容与大小。
 - **服务监控**：可选的站内监控页和 Cloudflare Workers + D1 独立可用性监控。
-- **远程训练（服务端）**：管理端独立「远程训练」页生成一次性配对码；YoloTrain（GPU 训练端）与通用远程训练节点服务均以出站长轮询连接注册接入；管理端直接下发任务（读取 YoloTrain 本机标注数据集或上传数据集 ZIP），训练端回传进度/指标/结果；任务列表下方的「训练端资源监控」窗口随节点心跳实时显示在线训练端的 CPU 占用、内存占用与 GPU 显存占用（无 GPU 时明确提示，采样超过 45 秒未更新显示为过期），支持任务取消与令牌吊销。已吊销的配对码、训练节点和标注站可手动彻底删除：删除训练节点会保留历史任务但解除关联，删除标注站会级联清理其名下任务与事件。详见 [`remote_training/README.md`](../remote_training/README.md)。
+- **远程训练（服务端）**：管理端独立「远程训练」页生成一次性配对码；YoloTrain（GPU 训练端）与通用远程训练节点服务均以出站长轮询连接注册接入；管理端直接下发任务（读取 YoloTrain 本机标注数据集或上传数据集 ZIP），支持「一键训练到最佳」自动寻优（至少 300 轮上限、按验证集指标早停并保留最优权重），训练端回传进度/指标/结果；任务列表下方的「训练端资源监控」窗口随节点心跳实时显示在线训练端的 CPU 占用、内存占用与 GPU 显存占用（无 GPU 时明确提示，采样超过 45 秒未更新显示为过期），支持任务取消与令牌吊销。已吊销的配对码、训练节点和标注站可手动彻底删除：删除训练节点会保留历史任务但解除关联，删除标注站会级联清理其名下任务与事件。详见 [`remote_training/README.md`](../remote_training/README.md)。
 - **部署适配**：可直接本机运行，也可通过 Windows 服务适配器、现有 HTTPS 反向代理或受限 SSH 隧道发布。
 
 ## 目录
@@ -89,11 +89,11 @@ python run_local.py
 | `YOLO_MAX_UPLOAD_FILES` | `1000` | 每批文件数上限；浏览器端会自动分批 |
 | `YOLO_RELEASE_CONFIG` | `<数据目录>/release_config.json` | 发布开关、目标仓库与 frp 发布主机配置 |
 | `YOLO_RELEASE_REPO` | `sheepxray/YoloCollaboration` | 默认 GitHub 发布仓库，可由发布配置覆盖 |
-| `YOLO_RELEASE_HOST` / `YOLO_RELEASE_PORT` | `frp-six.com` / `51376` | 打包文件上传链路的 SSH 入口 |
+| `YOLO_RELEASE_HOST` / `YOLO_RELEASE_PORT` | `frp-shy.com` / `51376` | 打包文件上传链路的 SSH 入口 |
 | `YOLO_RELEASE_USER` / `YOLO_RELEASE_REMOTE_ROOT` | `shwx52` / `C:/ProgramData/YoloRelease` | 发布主机账号与接收目录 |
 | `YOLO_RELEASE_IDENTITY` / `YOLO_RELEASE_KNOWN_HOSTS` | 未配置 | 只用于发布主机的 SSH 私钥与固定主机指纹文件 |
 | `YOLO_RELEASE_SCP` | Windows OpenSSH `scp.exe` | 上传可执行文件；其他系统可改为 PATH 中的 `scp` |
-| `YOLO_GITHUB_DIRECT` | `0` | 设为 `1` 时优先从标注服务器直传 GitHub；失败自动回退 frp |
+| `YOLO_GITHUB_DIRECT` | `0` | 设为 `1` 时允许 FRP 失败后从 ChromeBook 直传 GitHub 兜底；默认链路始终先走 FRP |
 | `YOLO_GH_PATH` / `YOLO_GH_TOKEN_FILE` | 见下方直传部署 | 本机 `gh.exe` 与 ACL 保护的令牌文件，仅由后台子进程读取 |
 
 如果使用已有的 `/collaboration/` 子路径反向代理，可参考 `collab_service.py` 的受限入口适配，或使用兼容该前缀的服务器入口；根路径本地运行不需要额外前缀或代理。
@@ -105,8 +105,8 @@ python run_local.py
 3. 对误领、质量不佳或需要重做的图片，标注员可将其移入回收池，避免继续出现在私人列表和导出中。
 4. 管理员在「回收池」查看原图、标注框、原领取者和回收操作人，再决定恢复或永久删除。
 5. 管理员在管理后台的打包区按需选择：
-   - **直传 GitHub**：后台生成有效已标定数据的快照，从标注服务器直传 GitHub；失败时自动切到 frp 备用线路。
-   - **经 FRP 发布**：二次确认后跳过 Windows 直传，固定通过 frp 接收主机发布到 GitHub Release。
+   - **发布到 GitHub（FRP 优先）**：后台生成有效已标定数据的快照，默认先经 FRP 发送到 Home 发布节点；FRP 失败时自动由 ChromeBook 直传 GitHub 兜底。
+   - **仅经 FRP 发布**：二次确认后固定通过 FRP 接收主机发布到 GitHub Release，不启用直传兜底。
    - **打包下载 ZIP**：二次确认后只在服务器上生成 ZIP，不调用 GitHub；完成后浏览器自动开始下载，也可在保留期内点击「下载 ZIP」再次获取。软删除、未标定和回收池照片不在快照内。
 6. 管理员可配置监控账号提供的只读探针令牌后查看「服务监控」，或仅使用独立的 Cloudflare 状态页。
 
@@ -174,13 +174,13 @@ Get-ChildItem .\test_*.py | ForEach-Object {
 
 ### 打包文件上传与 GitHub Release
 
-管理后台把三个操作并列展示，服务端用 `mode` 显式区分；只有后两个操作在浏览器弹出二次确认。默认发布链路优先直传，并把“标注数据”和“发布凭据”分开：
+管理后台把三个操作并列展示，服务端用 `mode` 显式区分；只有后两个操作在浏览器弹出二次确认。默认发布链路为 FRP 优先、ChromeBook 直传兜底，并把“标注数据”和“发布凭据”分开：
 
-1. 标注服务器在磁盘生成已标定数据的 ZIP 与 SHA-256 清单；浏览器只提交任务、轮询进度，不在浏览器内存中同步打包。
-2. `github_direct_enabled=true` 时，标注服务器用专用 `gh.exe` 和受限令牌文件直接校验并上传 GitHub Release。令牌只通过子进程环境变量传递，不进入源码、配置接口、URL、命令行或日志。任务状态显示 `uploading / direct`。
-3. 直传遇到网络、凭据、CLI、超时（默认 600 秒）或上传中断等失败时，记录精简的 `direct_error`，自动把同一 ZIP 经专用 SSH 密钥发送到 frp 主机的接收目录，状态切到 `transferring / frp`。若直传已创建 Release 但资产未完成，frp 端用任务标记识别自己的 Release 并通过 `gh release upload --clobber` 续传；资产补齐后若 Release 仍是草稿，再显式正式发布并复核状态和链接，不创建第二个 Release。
-4. frp 接收端的 `release_receiver.py` 校验清单、ZIP 与 SHA-256 后发布并写回状态，标注站轮询到最终链接。Windows 直传与 frp 回退共用同一幂等发布核心和发布说明标记。
-5. 选择 `mode=frp` 时直接进入第 3 步的 frp 传输，不启动 Windows 直传。选择 `mode=download` 时不需要 GitHub/FRP 凭据：任务完成后状态为 `ready_download`，浏览器自动下载，管理员也可通过鉴权下载接口再次获取；服务端按 `keep_download_packages`（默认保留最近 2 个）清理旧的浏览器下载包，不会上传或删除 GitHub Release。未携带 `mode` 的旧客户端按自动模式兼容：已配置直传时优先直传并回退，否则走 FRP。
+1. ChromeBook 在磁盘生成已标定数据的 ZIP 与 SHA-256 清单；浏览器只提交任务、轮询进度，不在浏览器内存中同步打包。
+2. 自动模式默认把同一 ZIP 经专用 SSH 密钥发送到 Home（FRP 主机）的接收目录，任务状态显示 `transferring / frp`。
+3. Home 接收端的 `release_receiver.py` 校验清单、ZIP 与 SHA-256 后发布并写回状态，ChromeBook 轮询到最终链接。若同任务已创建 Release 但资产未完成，接收端通过 `gh release upload --clobber` 续传；资产补齐后若 Release 仍是草稿，再显式正式发布并复核状态和链接，不创建第二个 Release。
+4. FRP 传输/接收失败时，自动模式会记录精简的 `frp_error`；若 `github_direct_enabled=true` 且 GitHub 凭据已配置，再由 ChromeBook 用专用 `gh.exe` 和受限令牌文件直传 GitHub Release 兜底（状态 `uploading / direct`），令牌只通过子进程环境变量传递。直传也失败才标记为 `failed`，错误中同时保留两段原因。FRP 成功与直传兜底共用同一幂等发布核心和发布说明标记。
+5. 选择 `mode=frp` 时仅走 FRP，不启用直传兜底。选择 `mode=download` 时不需要 GitHub/FRP 凭据：任务完成后状态为 `ready_download`，浏览器自动下载，管理员也可通过鉴权下载接口再次获取；服务端按 `keep_download_packages`（默认保留最近 2 个）清理旧的浏览器下载包，不会上传或删除 GitHub Release。未携带 `mode` 的旧客户端按自动模式兼容，始终先尝试 FRP。
 
 标注服务器的 `release_config.json` 示例（实际私钥、指纹与 GitHub 凭据不要提交）：
 

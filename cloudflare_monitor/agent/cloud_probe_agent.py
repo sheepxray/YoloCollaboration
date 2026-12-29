@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""YOLO external-monitor reporter. Standard library only, Python 3.8+.
+"""YOLO external-monitor reporter. Standard library for the default HTTPS transport.
 
 Each loop executes an actual HTTP check, then reports that result (success or
 failure) to the Cloudflare Worker. The bearer token is read from the local
 config and is never placed in logs or command-line arguments.
+
+An optional ``"transport": "http3"`` uses the aioquic dependency (vendored on
+hosts where TCP/SNI to workers.dev is blocked, but UDP/443 works). The local
+HTTP check still uses the standard library.
 """
 from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import socket
 import ssl
@@ -36,6 +41,7 @@ def read_config(path: Path) -> dict:
     check_url = raw.get("check_url", "")
     interval = raw.get("interval_seconds", 30)
     timeout = raw.get("request_timeout_seconds", 10)
+    transport = raw.get("transport", "https")
     if not isinstance(endpoint, str) or not (endpoint.startswith("https://") or endpoint.startswith("http://127.0.0.1:")) or not endpoint.endswith("/ingest"):
         raise ValueError("endpoint 必须是 https://…/ingest 或本机回环 /ingest")
     if not isinstance(token, str) or not token.startswith("ycp_") or not 40 <= len(token) <= 128:
@@ -59,9 +65,26 @@ def read_config(path: Path) -> dict:
         raise ValueError("interval_seconds 需为 10–300 的整数")
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 3 <= timeout <= 30:
         raise ValueError("request_timeout_seconds 需为 3–30 的整数")
+    http3_addresses = []
+    if transport not in ("https", "http3"):
+        raise ValueError("transport 需为 https 或 http3")
+    if transport == "http3":
+        if not endpoint.startswith("https://"):
+            raise ValueError("http3 上报端点必须是 https://…/ingest")
+        addresses = raw.get("http3_addresses")
+        if not isinstance(addresses, list) or not 1 <= len(addresses) <= 8:
+            raise ValueError("http3_addresses 需为 1–8 个固定 IP 地址")
+        for address in addresses:
+            try:
+                parsed_address = str(ipaddress.ip_address(address))
+            except ValueError as exc:
+                raise ValueError("http3_addresses 含无效 IP 地址") from exc
+            if parsed_address not in http3_addresses:
+                http3_addresses.append(parsed_address)
     return {"endpoint": endpoint, "token": token, "probe_id": probe_id, "check_url": check_url,
             "tcp_port": tcp_target,
-            "interval_seconds": interval, "request_timeout_seconds": timeout}
+            "interval_seconds": interval, "request_timeout_seconds": timeout,
+            "transport": transport, "http3_addresses": http3_addresses}
 
 
 class Logger:
@@ -148,6 +171,10 @@ def active_check(config: dict, ssl_context: ssl.SSLContext) -> dict:
 
 def report(config: dict, observation: dict, ssl_context: ssl.SSLContext) -> None:
     data = json.dumps(observation, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if config.get("transport") == "http3":
+        status, body = _report_http3(config, data)
+        _accept_report(config, status, body)
+        return
     req = urllib.request.Request(config["endpoint"], data=data, method="POST", headers={
         "Authorization": "Bearer " + config["token"],
         "Content-Type": "application/json",
@@ -172,6 +199,125 @@ def report(config: dict, observation: dict, ssl_context: ssl.SSLContext) -> None
         raise ProbeError("report_" + classify(exc))
 
 
+def _http3_exchange(endpoint: str, addresses: list[str], data: bytes, headers: list[tuple[str, str]],
+                    server_name: str, timeout: float):
+    """POST over QUIC/HTTP3, connecting to a pinned Cloudflare anycast address.
+
+    The certificate is still verified against the endpoint hostname (SNI).
+    aioquic is imported lazily so probes using the ordinary HTTPS transport
+    keep their standard-library-only runtime.
+    """
+    import asyncio
+    import ssl as _ssl
+    vendor = Path(__file__).resolve().parent / "vendor"
+    if vendor.is_dir() and str(vendor) not in sys.path:
+        sys.path.insert(0, str(vendor))
+    from aioquic.asyncio import QuicConnectionProtocol, connect
+    from aioquic.h3.connection import H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import ProtocolNegotiated
+
+    target = urllib.parse.urlsplit(endpoint)
+    port = target.port or 443
+    path = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, ""))
+
+    class Exchange(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._http = None
+            self._status = None
+            self._body = bytearray()
+            self._done = asyncio.get_running_loop().create_future()
+
+        def quic_event_received(self, event):
+            if isinstance(event, ProtocolNegotiated):
+                self._http = H3Connection(self._quic)
+            if self._http is not None:
+                for h3_event in self._http.handle_event(event):
+                    if isinstance(h3_event, HeadersReceived):
+                        for key, value in h3_event.headers:
+                            if key == b":status" and self._status is None:
+                                try:
+                                    self._status = int(value)
+                                except ValueError:
+                                    self._status = 0
+                        if h3_event.stream_ended and not self._done.done():
+                            self._done.set_result(None)
+                    elif isinstance(h3_event, DataReceived):
+                        if len(self._body) + len(h3_event.data) <= 4096:
+                            self._body.extend(h3_event.data)
+                        else:
+                            # Never buffer an unexpectedly large response.
+                            self._status = 0
+                        if h3_event.stream_ended and not self._done.done():
+                            self._done.set_result(None)
+
+        async def post(self):
+            stream_id = self._quic.get_next_available_stream_id()
+            self._http.send_headers(stream_id, [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", server_name.encode("ascii")),
+                (b":path", path.encode("ascii")),
+            ] + [(key.lower().encode("ascii"), value.encode("utf-8")) for key, value in headers], end_stream=False)
+            self._http.send_data(stream_id, data, end_stream=True)
+            self.transmit()
+            await self._done
+            return self._status or 0, bytes(self._body)
+
+    async def attempt(address: str):
+        configuration = QuicConfiguration(
+            is_client=True,
+            server_name=server_name,
+            alpn_protocols=["h3"],
+            verify_mode=_ssl.CERT_REQUIRED,
+        )
+        async with connect(address, port, configuration=configuration, create_protocol=Exchange,
+                           wait_connected=True) as exchange:
+            return await exchange.post()
+
+    async def run():
+        last_exc = None
+        for address in addresses:
+            try:
+                return await attempt(address)
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc
+
+    # One overall deadline covers handshake, request and response across retries.
+    deadline = asyncio.wait_for(run(), timeout)
+    return asyncio.run(deadline)
+
+
+def _report_http3(config: dict, data: bytes) -> tuple[int, bytes]:
+    target = urllib.parse.urlsplit(config["endpoint"])
+    headers = [
+        ("authorization", "Bearer " + config["token"]),
+        ("content-type", "application/json"),
+        ("accept", "application/json"),
+        ("user-agent", USER_AGENT),
+        ("content-length", str(len(data))),
+    ]
+    try:
+        return _http3_exchange(config["endpoint"], config["http3_addresses"], data, headers,
+                               target.hostname, config["request_timeout_seconds"])
+    except Exception as exc:
+        raise ProbeError("report_" + classify(exc))
+
+
+def _accept_report(config: dict, status: int, body: bytes) -> None:
+    if status != 200:
+        raise ProbeError(f"report_http_{status}")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ProbeError("report_protocol_error") from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True or payload.get("probe_id") != config["probe_id"]:
+        raise ProbeError("report_ack")
+
+
 def describe(label: str, config: dict, observation: dict, elapsed_ms: int) -> str:
     pid = config["probe_id"]
     if observation["ok"]:
@@ -193,7 +339,7 @@ def main() -> int:
         log.write("configuration invalid: " + str(exc))
         return 2
     ssl_context = ssl.create_default_context()
-    log.write(f"probe started id={config['probe_id']} interval={config['interval_seconds']}s check_url={config['check_url']}")
+    log.write(f"probe started id={config['probe_id']} interval={config['interval_seconds']}s check_url={config['check_url']} transport={config.get('transport', 'https')}")
     next_due = time.monotonic()
     while True:
         started = time.monotonic()

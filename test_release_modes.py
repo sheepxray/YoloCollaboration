@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-modes-", ignore_cleanup_er
         data_dir=root / "data", admin_password="admin-pass-91",
         release_config={
             "enabled": False, "repository": "sheepxray/YoloCollaboration",
-            "frp_host": "frp-six.com", "frp_port": 51376, "frp_user": "fixture",
+            "frp_host": "frp-shy.com", "frp_port": 51376, "frp_user": "fixture",
             "identity_file": str(key), "known_hosts_file": str(key),
             "remote_root": "C:/fixture", "keep_download_packages": 2,
         },
@@ -156,6 +156,17 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-modes-", ignore_cleanup_er
         done_direct = wait_job(manager, direct["job_id"], "published")
         assert done_direct["mode"] == "direct" and done_direct["upload_route"] == "direct"
         assert direct_calls == [direct["job_id"]] and frp_calls == [forced["job_id"]]
+
+        # Explicit auto mode now prefers FRP and does not touch direct when FRP succeeds.
+        release_pipeline.DirectGitHubPublisher = DirectSpy
+        release_pipeline.ReleaseClient = FrpSpyClient
+        started = admin.post("/api/admin/releases", json={"mode": "auto"}, headers=headers)
+        assert started.status_code == 202, started.get_json()
+        auto = started.get_json()["job"]
+        assert auto["mode"] == "auto" and auto["upload_route"] == "frp"
+        done_auto = wait_job(manager, auto["job_id"], "published")
+        assert done_auto["upload_route"] == "frp"
+        assert direct_calls == [direct["job_id"]] and frp_calls[-1] == auto["job_id"]
     finally:
         release_pipeline.DirectGitHubPublisher, release_pipeline.ReleaseClient = saved_direct, saved_client
 

@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-test-", ignore_cleanup_err
         data_dir=root / "app-data", admin_password="admin-pass-91",
         release_config={
             "enabled": True, "repository": "sheepxray/YoloCollaboration",
-            "frp_host": "frp-six.com", "frp_port": 51376, "frp_user": "shwx52",
+            "frp_host": "frp-shy.com", "frp_port": 51376, "frp_user": "shwx52",
             "remote_root": "C:/ProgramData/YoloRelease", "identity_file": str(identity),
             "known_hosts_file": str(known), "transfer_retries": 1,
             "remote_poll_seconds": 0.05, "remote_timeout_seconds": 15,
@@ -302,7 +302,7 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-test-", ignore_cleanup_err
             time.sleep(0.05)
         raise AssertionError("release did not reach %r: %r" % (expected, manager.latest()))
 
-    # New default: Windows publishes directly with its own protected token.
+    # Default route publishes through FRP to Home first.
     token_file = root / "github-token-fixture"; token = "fixture-token-never-print"
     token_file.write_text(token + "\n", encoding="utf-8")
     manager.config.update(github_direct_enabled=True, github_token_file=str(token_file), gh_path=str(identity))
@@ -314,39 +314,54 @@ with tempfile.TemporaryDirectory(prefix="yolo-release-test-", ignore_cleanup_err
         started_direct = post("/api/admin/releases")
         assert started_direct.status_code == 202, started_direct.get_json()
         direct_job = started_direct.get_json()["job"]
-        assert direct_job["upload_route"] == "direct"
+        assert direct_job["upload_route"] == "frp", direct_job
+        assert uploaded.wait(15)
+        await_state = wait_status("awaiting_release")
+        assert await_state["job_id"] == direct_job["job_id"] and await_state["upload_route"] == "frp"
+        assert len(transport_calls) == 2, "FRP first must not invoke the direct publisher"
+        continue_upload.set()
+        receiver = ReleaseReceiver(remote, {"repository": "sheepxray/YoloCollaboration", "gh_path": str(identity), "max_attempts": 2, "retry_delay_seconds": 0}, gh_runner=success_gh)
+        assert receiver.run_once()["published"] == 1
         final_direct = wait_status("published")
-        assert final_direct["job_id"] == direct_job["job_id"] and final_direct["upload_route"] == "direct"
+        assert final_direct["job_id"] == direct_job["job_id"] and final_direct["upload_route"] == "frp"
         assert final_direct["release_url"] == f"https://github.com/sheepxray/YoloCollaboration/releases/tag/{final_direct['tag']}"
         assert final_direct["direct_error"] == "" and final_direct["error"] == ""
-        assert len(transport_calls) == 1, "direct success must not contact the frp transport"
         assert success_gh.create_calls == 1 and success_gh.upload_calls == 0
         assert "github_token_file" not in admin.get("/api/admin/releases").get_json()["config"]
         assert not (Path(app.config["DATA_DIR"]) / "releases" / "work" / direct_job["job_id"]).exists()
 
-        # A timeout after GitHub created the Release is a real failure of the
-        # direct attempt. The same archive must fall back to frp and repair the
-        # job's partial Release by marker + --clobber, without a duplicate tag.
-        fallback_gh = FakeGh(); fallback_gh.fail_create_after_commit = True
+        # If the FRP transport fails, the same archive falls back to ChromeBook
+        # direct upload and records both the FRP and direct results.
+        fallback_gh = FakeGh()
         release_pipeline.DirectGitHubPublisher = lambda config, direct_root: saved_publisher(config, direct_root, gh_runner=fallback_gh)
-        started_fallback = post("/api/admin/releases")
-        assert started_fallback.status_code == 202, started_fallback.get_json()
-        fallback_job = started_fallback.get_json()["job"]
-        awaiting = wait_status("awaiting_release")
-        assert awaiting["job_id"] == fallback_job["job_id"] and awaiting["upload_route"] == "frp"
-        assert "GitHub CLI 未能完成发布" in awaiting["direct_error"]
-        assert len(transport_calls) == 2, "failed direct attempt must use the frp transport"
-        assert fallback_gh.create_calls == 1 and fallback_gh.upload_calls == 0
-        assert token not in json.dumps(admin.get("/api/admin/releases").get_json())
-        frp_receiver = ReleaseReceiver(remote, {"repository": "sheepxray/YoloCollaboration", "gh_path": str(identity), "max_attempts": 1, "retry_delay_seconds": 0, "github_token_file": str(token_file)}, gh_runner=fallback_gh)
-        assert frp_receiver.run_once()["published"] == 1
-        final_fallback = wait_status("published")
-        assert final_fallback["job_id"] == fallback_job["job_id"] and final_fallback["upload_route"] == "frp"
-        assert final_fallback["release_url"] == f"https://github.com/sheepxray/YoloCollaboration/releases/tag/{fallback_job['tag']}"
-        assert final_fallback["direct_error"] and final_fallback["error"] == ""
-        assert fallback_gh.create_calls == 1 and fallback_gh.upload_calls == 1
-        republished = fallback_gh.releases[fallback_job["tag"]]
-        assert republished["assets"][0]["name"] == fallback_job["asset_name"] and republished["assets"][0]["state"] == "uploaded"
+        saved_client = release_pipeline.ReleaseClient
+
+        class FailingReleaseClient:
+            def __init__(self, config):
+                pass
+
+            def upload(self, package, manifest):
+                raise RuntimeError("frp tunnel unavailable")
+
+            def fetch_status(self, job_id):
+                return None
+
+        release_pipeline.ReleaseClient = FailingReleaseClient
+        try:
+            started_fallback = post("/api/admin/releases")
+            assert started_fallback.status_code == 202, started_fallback.get_json()
+            fallback_job = started_fallback.get_json()["job"]
+            final_fallback = wait_status("published")
+            assert final_fallback["job_id"] == fallback_job["job_id"] and final_fallback["upload_route"] == "direct"
+            assert final_fallback["release_url"] == f"https://github.com/sheepxray/YoloCollaboration/releases/tag/{fallback_job['tag']}"
+            assert "frp tunnel unavailable" in final_fallback["frp_error"]
+            assert final_fallback["direct_error"] == "" and final_fallback["error"] == ""
+            assert fallback_gh.create_calls == 1 and fallback_gh.upload_calls == 0
+            republished = fallback_gh.releases[fallback_job["tag"]]
+            assert republished["assets"][0]["name"] == fallback_job["asset_name"] and republished["assets"][0]["state"] == "uploaded"
+            assert token not in json.dumps(admin.get("/api/admin/releases").get_json())
+        finally:
+            release_pipeline.ReleaseClient = saved_client
 
         # The actual subprocess adapter receives the token via GH_TOKEN only.
         import release_receiver

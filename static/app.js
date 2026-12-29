@@ -83,6 +83,21 @@ let toastTimer = null;
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const GH_PROXY_BASE = 'https://gh.dpik.top/';
+
+/* 把 GitHub Release 的资产地址转换为 gh.dpik.top 代理直链。
+   该代理的用法是 https://gh.dpik.top/<完整的 GitHub 文件链接>。 */
+function ghProxyReleaseDownloadUrl(repo, tag, asset) {
+  const r = String(repo || '').trim();
+  const t = String(tag || '').trim();
+  const a = String(asset || '').trim();
+  const safeRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(r);
+  const safeTag = /^(?!\.{1,2}$)[A-Za-z0-9_.-]+$/.test(t);
+  const safeAsset = /^(?!\.{1,2}$)[A-Za-z0-9_.-]+$/.test(a);
+  if (!safeRepo || !safeTag || !safeAsset) return '';
+  return GH_PROXY_BASE + 'https://github.com/' + r + '/releases/download/' +
+    encodeURIComponent(t) + '/' + encodeURIComponent(a);
+}
 
 /* ---------- toast ---------- */
 function toast(msg, ms) {
@@ -1657,9 +1672,9 @@ function renderReleasePanel() {
     if (job.class_count > 0) chips.push('<span class="release-chip"><b>' + job.class_count + '</b> 个类别</span>');
     if (job.size > 0) chips.push('<span class="release-chip">数据包 <b>' + releaseSize(job.size) + '</b></span>');
     if (job.tag) chips.push('<span class="release-chip">标签 <b>' + esc(job.tag) + '</b></span>');
-    if (job.upload_route === 'direct' && !published && job.mode !== 'download') chips.push('<span class="release-chip"><b>Windows 直传 GitHub</b></span>');
-    if (job.mode === 'frp') chips.push('<span class="release-chip"><b>' + (published ? '已通过 FRP 指定线路发布' : 'FRP 指定线路') + '</b></span>');
-    else if (job.upload_route === 'frp' && job.direct_error) chips.push('<span class="release-chip"><b>' + (published ? 'FRP 回退发布成功' : 'FRP 备用线路') + '</b></span>');
+    if (job.upload_route === 'direct' && !published && job.mode !== 'download') chips.push('<span class="release-chip"><b>服务端直传 GitHub</b></span>');
+    if (job.upload_route === 'direct' && job.frp_error) chips.push('<span class="release-chip"><b>' + (published ? 'FRP 失败后服务端直传成功' : '服务端直传备用线路') + '</b></span>');
+    else if (job.upload_route === 'frp' && job.mode !== 'download') chips.push('<span class="release-chip"><b>' + (published ? '已通过 FRP 线路发布' : 'FRP 线路') + '</b></span>');
     if (job.mode === 'download') chips.push('<span class="release-chip"><b>浏览器下载 · 不上传 GitHub</b></span>');
     if (job.release_url) chips.push('<span class="release-chip"><b>' + (published ? '已发布到 GitHub' : '远端处理中') + '</b></span>');
     const when = releaseTime(job.published_at || job.completed_at || job.updated_at);
@@ -1667,8 +1682,8 @@ function renderReleasePanel() {
   }
   $('#releaseMeta').innerHTML = chips.join('');
   const err = $('#releaseError');
-  const fallbackNote = job && job.direct_error && job.upload_route === 'frp'
-    ? '直传未成功，已自动改用 FRP 备用线路：' + job.direct_error : '';
+  const fallbackNote = job && job.frp_error && job.upload_route === 'direct'
+    ? 'FRP 线路未成功，已自动改用服务端直传 GitHub：' + job.frp_error : '';
   err.classList.toggle('hidden', !failed && !fallbackNote && !(cfg && !cfg.enabled));
   err.textContent = failed ? (job.error || '后台任务失败，请查看服务日志') : (fallbackNote || (cfg && !cfg.enabled ? 'GitHub 自动发布尚未启用，仍可使用“打包下载 ZIP”。' : ''));
 
@@ -1677,11 +1692,9 @@ function renderReleasePanel() {
   dest.textContent = job && job.mode === 'download'
     ? '打包位置 192.168.3.25 → 打包完成后由浏览器下载 ZIP，不上传 GitHub'
     : job && job.mode === 'frp'
-      ? '打包位置 192.168.3.25 → FRP 发布主机 ' + ((cfg && cfg.frp_host) || 'frp-six.com') + ' → ' + repo
+      ? '打包位置 192.168.3.25 → FRP 发布主机 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + ' → ' + repo
       : cfg && cfg.enabled
-      ? (cfg.direct_enabled
-        ? '打包位置 192.168.3.25 → 优先直传 GitHub ' + repo + '（失败自动改用 FRP）'
-        : '打包位置 192.168.3.25 → SSH 发布主机 ' + (cfg.frp_host || 'frp-six.com') + ' → ' + repo)
+      ? '打包位置 ChromeBook → 默认经 FRP 发布主机 Home → ' + repo + '（FRP 失败自动由 ChromeBook 直传 GitHub）'
       : '目标仓库 ' + repo + ' · GitHub 自动发布尚未启用';
   const link = $('#releaseLink');
   const validLink = published && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(job.release_url || '');
@@ -1699,6 +1712,20 @@ function renderReleasePanel() {
     link.removeAttribute('href');
     link.textContent = '';
   }
+  const proxyLink = $('#releaseProxyLink');
+  if (proxyLink) {
+    const proxyUrl = validLink
+      ? ghProxyReleaseDownloadUrl(job.repository || (cfg && cfg.repository) || 'sheepxray/YoloCollaboration', job.tag, job.asset_name)
+      : '';
+    proxyLink.classList.toggle('hidden', !proxyUrl);
+    if (proxyUrl) {
+      proxyLink.href = proxyUrl;
+      proxyLink.title = '通过 gh.dpik.top 代理直接下载数据集 ' + (job.asset_name || 'ZIP');
+    } else {
+      proxyLink.removeAttribute('href');
+      proxyLink.removeAttribute('title');
+    }
+  }
 
   const busy = S.releaseSubmitting || active;
   const loaded = !!cfg;
@@ -1709,7 +1736,7 @@ function renderReleasePanel() {
     directBtn.title = busy ? '后台正在处理当前打包任务'
       : !loaded ? '正在读取发布配置'
         : !cfg.enabled || !cfg.direct_enabled ? '当前未启用 Windows 直传 GitHub'
-          : !hasData ? '当前没有已标定照片' : '后台打包后从 192.168.3.25 优先直传 GitHub；直传失败会自动经 FRP 发布';
+          : !hasData ? '当前没有已标定照片' : '后台打包后默认经 FRP 发布到 Home；FRP 失败会自动由 ChromeBook 直传 GitHub';
   }
   const frpBtn = $('#releaseFrpBtn');
   if (frpBtn) {
@@ -1717,7 +1744,7 @@ function renderReleasePanel() {
     frpBtn.title = busy ? '后台正在处理当前打包任务'
       : !loaded ? '正在读取发布配置'
         : !cfg.enabled ? 'FRP 发布尚未启用'
-          : !hasData ? '当前没有已标定照片' : '确认后强制经 ' + ((cfg && cfg.frp_host) || 'frp-six.com') + ' 发布，不尝试 Windows 直传';
+          : !hasData ? '当前没有已标定照片' : '确认后仅经 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + ' 发布，不使用直传兜底';
   }
   const downloadBtn = $('#releaseDownloadBtn');
   if (downloadBtn) {
@@ -1806,7 +1833,7 @@ async function exportZip(mode = 'auto') {
   const repo = cfg.repository || 'sheepxray/YoloCollaboration';
   const snapshotNote = '此次快照包含点击时已标定且未进入回收池的 ' + count + ' 张照片；之后的修改不会进入本包。';
   if (mode === 'frp') {
-    const note = '将跳过 Windows 直传，由 192.168.3.25 把本次 ZIP 发送到 ' + ((cfg && cfg.frp_host) || 'frp-six.com') + '，再由发布主机上传到 GitHub ' + repo + ' 的 Release。';
+    const note = '将只经 FRP 线路发布：由 ChromeBook 把本次 ZIP 发送到 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + '，再由 Home 发布主机上传到 GitHub ' + repo + ' 的 Release。';
     if (!confirm('确认强制经 FRP 发布当前数据？\n\n' + note + '\n\n' + snapshotNote)) return;
   } else if (mode === 'download') {
     const note = '只在 192.168.3.25 后台打包，完成后自动由当前浏览器下载 ZIP，不会上传到 GitHub。大包请保持此页面打开并预留磁盘空间。';
@@ -1829,9 +1856,9 @@ async function exportZip(mode = 'auto') {
         if (maybeTriggerPendingReleaseDownload()) toast('ZIP 已打包完成，正在开始浏览器下载', 4400);
         else toast('已开始后台打包，完成后将自动下载 ZIP', 4200);
       } else if (mode === 'frp') {
-        toast('已开始后台打包，将强制经 FRP 发布', 3800);
+        toast('已开始后台打包，将仅经 FRP 发布', 3800);
       } else {
-        toast('已开始后台打包，优先直传 GitHub，失败自动改用 FRP', 3800);
+        toast('已开始后台打包，默认经 FRP 发布，失败自动由服务端直传 GitHub', 3800);
       }
     }
   } finally {
@@ -2157,7 +2184,7 @@ document.addEventListener('visibilitychange', () => {
 /* ---------- 远程训练（管理员） ---------- */
 const REMOTE_STATUS_LABELS = { queued: '排队中', dispatched: '已派发', running: '训练中', done: '已完成', error: '失败', cancelled: '已取消', lost: '失联' };
 const REMOTE_PAIRING_LABELS = { active: '待使用', used: '已使用', expired: '已过期', revoked: '已吊销' };
-const REMOTE_EVENT_LABELS = { created: '任务创建', dispatched: '已派发', progress: '训练进度', done: '训练完成', error: '训练失败', cancelled: '任务取消', cancel_requested: '请求取消', requeued: '退回队列' };
+const REMOTE_EVENT_LABELS = { created: '任务创建', dispatched: '已派发', progress: '训练进度', done: '训练完成', error: '训练失败', cancelled: '任务取消', cancel_requested: '请求取消', requeued: '退回队列', model_uploaded: '模型回传', model_release: '模型发布' };
 const REMOTE_ACTIVE_JOB = ['queued', 'dispatched', 'running'];
 
 function remoteTime(v) {
@@ -2376,6 +2403,44 @@ function renderRemoteJobDetail() {
       parts.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(String(v)) + '</dd>').join('') +
       '</dl></div>';
   }
+  const rel = result && result.model_release;
+  if (rel && typeof rel === 'object') {
+    const relStatus = {
+      worker_direct_uploading: '训练端直传 GitHub 中',
+      worker_direct_failed: '训练端直传失败，回传服务端',
+      server_received: '已回传服务端，等待发布',
+      server_direct_uploading: '服务端直传 GitHub 中',
+      frp_uploading: '通过 FRP 线路上传中',
+      awaiting_release: '等待发布节点上传 GitHub',
+      published: '已发布到 GitHub Release',
+      failed: '模型发布失败',
+      skipped: '服务端模型发布已跳过',
+    }[rel.status] || rel.status || '—';
+    const routeText = { worker_direct: '训练端直传 GitHub（旧路线）', server: '回传 Collaboration 服务端', server_direct: '服务端直传 GitHub', frp: 'FRP 线路发布' }[rel.route] || '—';
+    const releaseUrl = String(rel.release_url || '');
+    const safeUrl = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(releaseUrl) ? releaseUrl : '';
+    let relHtml = '<div class="rm-detail-block"><h4>模型保存</h4><dl class="rm-dl">' +
+      '<dt>发布状态</dt><dd>' + esc(relStatus) + '</dd>' +
+      '<dt>实际线路</dt><dd>' + esc(routeText) + '</dd>';
+    if (rel.repository) relHtml += '<dt>目标仓库</dt><dd>' + esc(rel.repository) + '</dd>';
+    if (rel.tag) relHtml += '<dt>Release 标签</dt><dd>' + esc(rel.tag) + '</dd>';
+    if (rel.asset_name) relHtml += '<dt>权重文件</dt><dd>' + esc(rel.asset_name) + '</dd>';
+    if (rel.size) relHtml += '<dt>文件大小</dt><dd>' + esc(releaseSize(rel.size)) + '</dd>';
+    if (rel.sha256) relHtml += '<dt>SHA-256</dt><dd><code>' + esc(rel.sha256) + '</code></dd>';
+    if (rel.worker_direct_error) relHtml += '<dt>训练端直传失败原因</dt><dd>' + esc(rel.worker_direct_error) + '</dd>';
+    if (rel.frp_error) relHtml += '<dt>FRP 线路失败原因</dt><dd>' + esc(rel.frp_error) + '</dd>';
+    if (rel.server_direct_error) relHtml += '<dt>服务端直传失败原因</dt><dd>' + esc(rel.server_direct_error) + '</dd>';
+    if (rel.error) relHtml += '<dt>错误</dt><dd>' + esc(rel.error) + '</dd>';
+    const directUrl = safeUrl
+      ? ghProxyReleaseDownloadUrl(rel.repository, rel.tag, rel.asset_name)
+      : '';
+    if (safeUrl) relHtml += '<dt>Release 链接</dt><dd><div class="rm-release-actions">' +
+      '<a href="' + esc(safeUrl) + '" target="_blank" rel="noopener">' + esc(safeUrl) + '</a>' +
+      (directUrl ? '<a class="btn ghost small rm-proxy-download" href="' + esc(directUrl) + '" target="_blank" rel="noopener noreferrer" title="通过 gh.dpik.top 代理直接下载模型权重">直接下载模型权重 ↓</a>' : '') +
+      '</div></dd>';
+    relHtml += '</dl></div>';
+    resultHtml += relHtml;
+  }
   if (metrics) {
     resultHtml += '<div class="rm-detail-block"><h4>最新指标</h4><pre class="rm-pre">' + esc(JSON.stringify(metrics, null, 2)) + '</pre></div>';
   }
@@ -2394,6 +2459,7 @@ function renderRemoteJobDetail() {
       '<dt>训练节点</dt><dd>' + esc(job.worker_name || job.worker_id || '未分配') + '</dd>' +
       '<dt>数据集</dt><dd>' + esc(job.dataset_name || '—') + (job.dataset_size ? '（' + esc(releaseSize(job.dataset_size)) + '）' : '') + '</dd>' +
       '<dt>数据集来源</dt><dd>' + (params.dataset_source === 'local' ? '训练端本地已标注数据（YoloTrain 即时切分）' : '上传的数据集 ZIP') + '</dd>' +
+      '<dt>训练模式</dt><dd>' + (params.auto_best ? '一键训练到最佳（自动寻优 · 验证集早停 · 最优权重）' : '标准训练') + '</dd>' +
       '<dt>轮次</dt><dd>' + esc(String(job.epoch || 0)) + ' / ' + esc(String(epochs)) + '</dd>' +
       '<dt>模型</dt><dd>' + esc(params.model || '—') + '</dd>' +
       '<dt>设备 / 批大小 / 输入尺寸</dt><dd>' + esc(params.device || '—') + ' / ' + esc(String(params.batch !== undefined ? params.batch : '—')) + ' / ' + esc(String(params.imgsz !== undefined ? params.imgsz : '—')) + '</dd>' +
@@ -2519,8 +2585,7 @@ function renderRemoteWorkerOptions() {
   sel.disabled = source === 'local' && !candidates.length;
 }
 
-async function onRemoteJobSubmit(ev) {
-  ev.preventDefault();
+async function submitRemoteJob(autoBest) {
   if (S.remoteJobSubmitting) return;
   const source = $('#rmJobDatasetSource').value;
   const workerId = $('#rmJobWorker').value;
@@ -2535,7 +2600,8 @@ async function onRemoteJobSubmit(ev) {
     batch: parseInt($('#rmJobBatch').value, 10),
     device: ($('#rmJobDevice').value || '0').trim(),
     val_ratio: parseFloat($('#rmJobVal').value),
-    model: ($('#rmJobModel').value || 'yolo26n.pt').trim()
+    model: ($('#rmJobModel').value || 'yolo26n.pt').trim(),
+    auto_best: !!autoBest
   };
   if (!Number.isFinite(params.epochs) || !Number.isFinite(params.imgsz) || !Number.isFinite(params.batch) || !Number.isFinite(params.val_ratio)) {
     toast('请检查训练参数：epochs / imgsz / batch / val 比例需为数字');
@@ -2550,9 +2616,12 @@ async function onRemoteJobSubmit(ev) {
     fd.append('dataset', file);
   }
   const btn = $('#rmJobCreateBtn');
+  const autoBtn = $('#rmJobAutoBestBtn');
   S.remoteJobSubmitting = true;
   btn.disabled = true;
-  btn.textContent = source === 'upload' ? '上传并下发中…' : '下发中…';
+  if (autoBtn) autoBtn.disabled = true;
+  if (autoBest && autoBtn) autoBtn.textContent = source === 'upload' ? '上传并寻优中…' : '寻优下发中…';
+  else btn.textContent = source === 'upload' ? '上传并下发中…' : '下发中…';
   try {
     const res = await request('api/admin/remote/jobs', { method: 'POST', body: fd });
     if (!res.ok) {
@@ -2560,7 +2629,7 @@ async function onRemoteJobSubmit(ev) {
       return;
     }
     const job = res.data.job || {};
-    toast('训练任务已下发：' + (job.id || ''), 4000);
+    toast((autoBest ? '自动寻优任务已下发：' : '训练任务已下发：') + (job.id || ''), 4000);
     $('#rmJobDataset').value = '';
     S.remoteJobId = job.id || '';
     if (S.remoteJobId) await loadRemoteJobDetail(S.remoteJobId, true);
@@ -2569,7 +2638,20 @@ async function onRemoteJobSubmit(ev) {
     S.remoteJobSubmitting = false;
     btn.disabled = false;
     btn.textContent = '下发训练任务';
+    if (autoBtn) {
+      autoBtn.disabled = false;
+      autoBtn.textContent = '一键训练到最佳';
+    }
   }
+}
+
+function onRemoteJobSubmit(ev) {
+  ev.preventDefault();
+  return submitRemoteJob(false);
+}
+
+function onRemoteAutoBestClick() {
+  return submitRemoteJob(true);
 }
 
 async function copyRemotePairCode() {
@@ -2670,6 +2752,8 @@ function bindEvents() {
   $('#rmRefreshBtn').addEventListener('click', () => loadRemote(true));
   $('#rmPairForm').addEventListener('submit', onRemotePairSubmit);
   $('#rmJobForm').addEventListener('submit', onRemoteJobSubmit);
+  const autoBestBtn = $('#rmJobAutoBestBtn');
+  if (autoBestBtn) autoBestBtn.addEventListener('click', onRemoteAutoBestClick);
   $('#rmJobDatasetSource').addEventListener('change', syncRemoteJobForm);
   $('#remoteView').addEventListener('click', onRemoteClick);
   $('#monitorRefreshBtn').addEventListener('click', () => refreshMonitor(true));

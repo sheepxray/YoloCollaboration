@@ -10,11 +10,14 @@ It never stores credentials or accepts arbitrary upstream destinations.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import ipaddress
 import json
 import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +27,104 @@ UPSTREAM = "https://yolo-status.sheepxray.workers.dev"
 MAX_REPORT_BYTES = 4096
 PREFIX = "/yolo-status"
 REPORT_PATH = "/monitor-ingest"
+MAX_UPSTREAM_BYTES = 8 * 1024 * 1024
+
+
+def http3_request(url: str, addresses: list[str], method: str, headers: dict[str, str],
+                  body: bytes | None, timeout: float, vendor: str | None) -> tuple[int, dict[str, str], bytes]:
+    """Exchange one HTTP request with the fixed HTTPS origin over QUIC/HTTP3.
+
+    The relay sits on hosts where ordinary HTTPS to workers.dev is reset or
+    times out. aioquic is loaded only for this opt-in transport, so the
+    original standard-library relay remains available for direct deployments.
+    """
+    if vendor and vendor not in sys.path:
+        sys.path.insert(0, vendor)
+    from aioquic.asyncio import QuicConnectionProtocol, connect
+    from aioquic.h3.connection import H3Connection
+    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.events import ProtocolNegotiated
+
+    target = urllib.parse.urlsplit(url)
+    if target.scheme != "https" or not target.hostname:
+        raise ValueError("HTTP/3 upstream must be an HTTPS URL")
+    port = target.port or 443
+    authority = target.hostname if port == 443 else f"{target.hostname}:{port}"
+    path = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, ""))
+    request_headers = [
+        (key.lower().encode("ascii"), value.encode("utf-8"))
+        for key, value in headers.items()
+        if key.lower() not in ("host", "connection", "transfer-encoding", "content-length")
+    ]
+
+    class Exchange(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._http = None
+            self._status = 0
+            self._headers: dict[str, str] = {}
+            self._body = bytearray()
+            self._done = asyncio.get_running_loop().create_future()
+
+        def quic_event_received(self, event):
+            if isinstance(event, ProtocolNegotiated):
+                self._http = H3Connection(self._quic)
+            if self._http is None:
+                return
+            for h3_event in self._http.handle_event(event):
+                if isinstance(h3_event, HeadersReceived):
+                    for key, value in h3_event.headers:
+                        if key == b":status":
+                            self._status = int(value)
+                        elif not key.startswith(b":"):
+                            self._headers[key.decode("ascii").lower()] = value.decode("latin-1")
+                    if h3_event.stream_ended and not self._done.done():
+                        self._done.set_result(None)
+                elif isinstance(h3_event, DataReceived):
+                    if len(self._body) + len(h3_event.data) > MAX_UPSTREAM_BYTES:
+                        if not self._done.done():
+                            self._done.set_exception(ValueError("upstream response too large"))
+                        return
+                    self._body.extend(h3_event.data)
+                    if h3_event.stream_ended and not self._done.done():
+                        self._done.set_result(None)
+
+        async def request(self):
+            stream_id = self._quic.get_next_available_stream_id()
+            self._http.send_headers(stream_id, [
+                (b":method", method.encode("ascii")),
+                (b":scheme", b"https"),
+                (b":authority", authority.encode("ascii")),
+                (b":path", path.encode("ascii")),
+            ] + request_headers, end_stream=body is None)
+            if body is not None:
+                self._http.send_data(stream_id, body, end_stream=True)
+            self.transmit()
+            await self._done
+            return self._status, self._headers, bytes(self._body)
+
+    async def attempt(address: str):
+        configuration = QuicConfiguration(
+            is_client=True,
+            server_name=target.hostname,
+            alpn_protocols=["h3"],
+            verify_mode=ssl.CERT_REQUIRED,
+        )
+        async with connect(address, port, configuration=configuration, create_protocol=Exchange,
+                           wait_connected=True) as exchange:
+            return await exchange.request()
+
+    async def run():
+        last_error = None
+        for address in addresses:
+            try:
+                return await attempt(address)
+            except Exception as exc:
+                last_error = exc
+        raise last_error
+
+    return asyncio.run(asyncio.wait_for(run(), timeout))
 
 
 def stamp() -> str:
@@ -34,10 +135,14 @@ class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, handler, ssl_context, log_path):
+    def __init__(self, address, handler, ssl_context, log_path, transport="https",
+                 http3_addresses=(), vendor=None):
         super().__init__(address, handler)
         self.ssl_context = ssl_context
         self.log_path = log_path
+        self.transport = transport
+        self.http3_addresses = list(http3_addresses)
+        self.vendor = vendor
 
     def log(self, line: str) -> None:
         line = stamp() + " " + line.replace("\r", " ").replace("\n", " ")[:400]
@@ -88,37 +193,45 @@ class Handler(BaseHTTPRequestHandler):
                 authorization = self.headers.get("Authorization", "")
                 if authorization.startswith("Bearer "):
                     headers["Authorization"] = authorization
-        req = urllib.request.Request(UPSTREAM + upstream_path, data=body, method=method, headers=headers)
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=self.server.ssl_context)
-        )
         started = time.monotonic()
         try:
-            with opener.open(req, timeout=15) as upstream:
-                status = upstream.status
-                response_headers = upstream.headers
-                payload = upstream.read(8 * 1024 * 1024)
-        except urllib.error.HTTPError as exc:
-            status = int(exc.code)
-            response_headers = exc.headers
-            try:
-                payload = exc.read(1024 * 1024)
-            except Exception:
-                payload = b"{}"
-            finally:
+            if self.server.transport == "http3":
+                status, response_headers, payload = http3_request(
+                    UPSTREAM + upstream_path, self.server.http3_addresses, method, headers, body, 15,
+                    self.server.vendor)
+            else:
+                req = urllib.request.Request(UPSTREAM + upstream_path, data=body, method=method, headers=headers)
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=self.server.ssl_context)
+                )
                 try:
-                    exc.close()
-                except Exception:
-                    pass
+                    with opener.open(req, timeout=15) as upstream:
+                        status = upstream.status
+                        response_headers = upstream.headers
+                        payload = upstream.read(MAX_UPSTREAM_BYTES)
+                except urllib.error.HTTPError as exc:
+                    status = int(exc.code)
+                    response_headers = exc.headers
+                    try:
+                        payload = exc.read(MAX_UPSTREAM_BYTES)
+                    except Exception:
+                        payload = b"{}"
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:
+                            pass
         except Exception as exc:
             reason = type(exc).__name__[:60]
             self.server.log(f"{method} {upstream_path.split('?', 1)[0]} status=502 error=upstream_{reason}")
             self.send_json_error(502, "relay_upstream_unavailable")
             return
         self.send_response(status)
-        content_type = response_headers.get("Content-Type", "application/octet-stream")
+        # urllib headers are case-insensitive; the HTTP/3 client stores lowercase names.
+        content_type = (response_headers.get("Content-Type")
+                        or response_headers.get("content-type") or "application/octet-stream")
         self.send_header("Content-Type", content_type)
-        cache_control = response_headers.get("Cache-Control")
+        cache_control = response_headers.get("Cache-Control") or response_headers.get("cache-control")
         if cache_control:
             self.send_header("Cache-Control", cache_control)
         else:
@@ -207,6 +320,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Loopback relay to YOLO status Worker")
     parser.add_argument("--listen", default="127.0.0.1:18872")
     parser.add_argument("--log")
+    parser.add_argument("--transport", choices=("https", "http3"), default="https")
+    parser.add_argument("--http3-addresses", nargs="+", default=[])
+    parser.add_argument("--vendor", help="optional directory containing aioquic")
     args = parser.parse_args()
     host, port_text = args.listen.rsplit(":", 1)
     if host != "127.0.0.1":
@@ -214,8 +330,20 @@ def main() -> int:
     port = int(port_text)
     if not 1024 <= port <= 65535:
         raise SystemExit("invalid loopback port")
-    server = RelayServer((host, port), Handler, ssl.create_default_context(), args.log)
-    server.log(f"relay started listen={host}:{port} upstream={UPSTREAM}")
+    addresses = []
+    for value in args.http3_addresses:
+        parsed = ipaddress.ip_address(value)
+        if parsed.version != 4 or str(parsed) not in addresses:
+            if parsed.version != 4:
+                raise SystemExit("HTTP/3 upstream addresses must be IPv4")
+            addresses.append(str(parsed))
+    if not 1 <= len(addresses) <= 8:
+        raise SystemExit("provide 1–8 HTTP/3 upstream addresses")
+    if args.transport == "http3" and not args.vendor:
+        raise SystemExit("--vendor is required for HTTP/3")
+    server = RelayServer((host, port), Handler, ssl.create_default_context(), args.log,
+                         args.transport, addresses, args.vendor)
+    server.log(f"relay started listen={host}:{port} upstream={UPSTREAM} transport={args.transport}")
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

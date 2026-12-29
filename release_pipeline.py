@@ -40,8 +40,8 @@ LOCAL_STAGES = {
     "queued": "等待后台任务",
     "packaging": "正在打包",
     "packaged": "打包完成",
-    "uploading": "正在从标注服务器直传 GitHub",
-    "transferring": "正在改用 FRP 备用线路发布",
+    "uploading": "正在经 FRP 线路发送到 Home",
+    "transferring": "正在经 FRP 线路发送到 Home",
     "awaiting_release": "等待 GitHub Release 发布",
     "published": "已发布",
     "ready_download": "打包完成，可下载",
@@ -366,10 +366,8 @@ class ReleaseManager:
                 "progress": {"phase": "queued", "current": 0, "total": count, "percent": 0},
                 "image_count": 0, "box_count": 0, "class_count": 0,
                 "size": 0, "sha256": "", "release_url": "", "error": "",
-                "remote_status": "", "upload_route": (
-                    ("direct" if self.direct_enabled else "frp") if mode in {"auto", "direct"} else mode
-                ),
-                "direct_error": "",
+                "remote_status": "", "upload_route": "direct" if mode == "direct" else ("frp" if mode in {"auto", "frp"} else mode),
+                "direct_error": "", "frp_error": "",
             }
             atomic_write_json(self.state_dir / (job_id + ".json"), job)
         threading.Thread(target=self._run_job, args=(job_id,), daemon=True).start()
@@ -527,32 +525,71 @@ class ReleaseManager:
         }
 
     def _publish(self, job_id: str, job: dict, stage_dir: Path) -> None:
-        """Try Windows direct upload first; only a failed attempt reaches frp."""
+        """Default auto route uses FRP to Home first, then ChromeBook direct GitHub."""
         manifest = self._manifest(job)
-        if job.get("mode", "auto") in {"auto", "direct"} and self.direct_enabled:
-            direct_root = stage_dir / "github-direct"
-            self._write(job_id, status="uploading", upload_route="direct", upload_attempt=1,
-                        direct_error="", progress={"phase": "direct_upload", "current": 0, "total": 1, "percent": 100})
-            try:
-                published = DirectGitHubPublisher(self.config, direct_root).publish(Path(job["package"]), manifest)
-            except Exception as exc:
+        mode = job.get("mode", "auto")
+        if mode == "direct":
+            self._publish_direct(job_id, job, stage_dir, manifest, allow_fallback=False)
+            return
+        if mode == "frp":
+            self._transfer_frp(job_id, job, stage_dir, manifest)
+            return
+        # auto: FRP to Home first; if the FRP route fails, fall back to
+        # ChromeBook direct GitHub upload while preserving the original archive.
+        try:
+            self._transfer_frp(job_id, job, stage_dir, manifest, raise_on_failure=True)
+            return
+        except Exception as exc:
+            frp_error = clean_error(exc, 600)
+            self._write(job_id, frp_error=frp_error)
+        if self.direct_enabled:
+            self._publish_direct(
+                job_id, job, stage_dir, manifest, allow_fallback=False,
+                frp_error=frp_error,
+            )
+            return
+        self._write(
+            job_id, status="failed", upload_route="frp", frp_error=frp_error,
+            error="FRP 发布失败：" + frp_error,
+            progress={"phase": "failed", "current": 1, "total": 1, "percent": 100},
+        )
+
+    def _publish_direct(self, job_id: str, job: dict, stage_dir: Path, manifest: dict,
+                        allow_fallback: bool, frp_error: str = "") -> None:
+        direct_root = stage_dir / "github-direct"
+        self._write(job_id, status="uploading", upload_route="direct", upload_attempt=1,
+                    direct_error="", error="",
+                    progress={"phase": "direct_upload", "current": 0, "total": 1, "percent": 100})
+        try:
+            published = DirectGitHubPublisher(self.config, direct_root).publish(Path(job["package"]), manifest)
+            self._write(
+                job_id, status="published", upload_route="direct", direct_error="",
+                frp_error=frp_error or str(job.get("frp_error") or ""),
+                release_url=str(published["release_url"]),
+                published_at=published.get("published_at") or utc_now(),
+                error="", progress={"phase": "published", "current": 1, "total": 1, "percent": 100},
+            )
+            shutil.rmtree(self.work_root / job_id, ignore_errors=True)
+            self._prune_packages()
+        except Exception as exc:
+            if allow_fallback:
                 fallback_reason = clean_error(exc, 600)
                 self._write(job_id, upload_route="frp", direct_error=fallback_reason)
-            else:
-                self._write(
-                    job_id, status="published", upload_route="direct", direct_error="",
-                    release_url=str(published["release_url"]),
-                    published_at=published.get("published_at") or utc_now(),
-                    error="", progress={"phase": "published", "current": 1, "total": 1, "percent": 100},
-                )
-                shutil.rmtree(self.work_root / job_id, ignore_errors=True)
-                self._prune_packages()
+                self._transfer_frp(job_id, job, stage_dir, manifest)
                 return
-            finally:
-                shutil.rmtree(direct_root, ignore_errors=True)
-        self._transfer_frp(job_id, job, stage_dir, manifest)
+            direct_error = clean_error(exc)
+            self._write(
+                job_id, status="failed", upload_route="direct", direct_error=direct_error,
+                frp_error=frp_error,
+                error=("FRP 发布失败：" + frp_error + "；服务端直传 GitHub 失败：" + direct_error)
+                if frp_error else "服务端直传 GitHub 失败：" + direct_error,
+                progress={"phase": "failed", "current": 1, "total": 1, "percent": 100},
+            )
+        finally:
+            shutil.rmtree(direct_root, ignore_errors=True)
 
-    def _transfer_frp(self, job_id: str, job: dict, stage_dir: Path, manifest: dict) -> None:
+    def _transfer_frp(self, job_id: str, job: dict, stage_dir: Path, manifest: dict,
+                      raise_on_failure: bool = False) -> None:
         config = dict(self.config)
         config["work_dir"] = str(stage_dir)
         client = ReleaseClient(config)
@@ -568,9 +605,9 @@ class ReleaseManager:
                 time.sleep(min(5, attempt))
         self._write(job_id, status="awaiting_release", remote_status="received",
                     progress={"phase": "awaiting_release", "current": 1, "total": 1, "percent": 100})
-        self._monitor_remote(job_id)
+        self._monitor_remote(job_id, raise_on_failure=raise_on_failure)
 
-    def _monitor_remote(self, job_id: str) -> None:
+    def _monitor_remote(self, job_id: str, raise_on_failure: bool = False) -> None:
         job = self.get(job_id)
         if not job or job.get("status") != "awaiting_release":
             return
@@ -597,15 +634,21 @@ class ReleaseManager:
                         self._prune_packages()
                         return
                     if remote_status in {"failed", "rejected"}:
+                        detail = "GitHub 自动发布失败：" + clean_error(remote.get("error"), 400)
                         self._write(job_id, status="failed", remote_status=remote_status,
-                                    error="GitHub 自动发布失败：" + clean_error(remote.get("error"), 400),
+                                    error=detail,
                                     progress={"phase": "failed", "current": 1, "total": 1, "percent": 100})
+                        if raise_on_failure:
+                            raise RuntimeError(detail)
                         shutil.rmtree(self.work_root / job_id, ignore_errors=True)
                         return
                     self._write(job_id, remote_status=remote_status, remote_attempt=remote.get("attempts", 0))
             time.sleep(self.poll_interval)
-        self._write(job_id, status="failed", error="等待发布主机完成 GitHub Release 超时，请检查主机日志",
+        timeout_error = "等待发布主机完成 GitHub Release 超时，请检查主机日志"
+        self._write(job_id, status="failed", error=timeout_error,
                     progress={"phase": "failed", "current": 1, "total": 1, "percent": 100})
+        if raise_on_failure:
+            raise RuntimeError(timeout_error)
 
     def _prune_packages(self) -> None:
         """Retain recent local copies for published and browser-download jobs."""

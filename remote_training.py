@@ -28,6 +28,10 @@ from pathlib import Path, PurePosixPath
 
 from flask import current_app, g, jsonify, request, send_file
 
+from model_release_manager import ModelReleaseManager, ModelUploadError
+
+AUTO_BEST_MIN_EPOCHS = 300
+
 REMOTE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS remote_pairings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,8 +109,10 @@ REMOTE_MACHINE_ENDPOINTS = frozenset({
     "api_remote_worker_register",
     "api_remote_worker_poll",
     "api_remote_worker_heartbeat",
+    "api_remote_worker_cancel_check",
     "api_remote_worker_job_status",
     "api_remote_worker_job_dataset",
+    "api_remote_worker_job_model",
     "api_remote_worker_revoke",
     "api_remote_station_register",
     "api_remote_station_revoke",
@@ -426,7 +432,18 @@ def validate_job_params(raw) -> dict:
     dataset_source = str(raw.get("dataset_source", "upload") or "upload").strip().lower()
     if dataset_source not in ("upload", "local"):
         raise RemoteError("dataset_source 只能是 upload 或 local")
-    return {
+    auto_raw = raw.get("auto_best", False)
+    if isinstance(auto_raw, bool):
+        auto_best = auto_raw
+    elif auto_raw is None or auto_raw == "":
+        auto_best = False
+    elif isinstance(auto_raw, (int, float)) and auto_raw in (0, 1):
+        auto_best = bool(auto_raw)
+    elif isinstance(auto_raw, str) and auto_raw.strip().lower() in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+        auto_best = auto_raw.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        raise RemoteError("auto_best 需为布尔值")
+    params = {
         "epochs": epochs,
         "imgsz": imgsz,
         "batch": batch,
@@ -434,7 +451,25 @@ def validate_job_params(raw) -> dict:
         "device": device,
         "model": model,
         "dataset_source": dataset_source,
+        "auto_best": auto_best,
     }
+    if auto_best:
+        # 一键训练到最佳：至少给足 300 轮上限，配合验证集早停避免无效训练
+        params["epochs"] = max(epochs, AUTO_BEST_MIN_EPOCHS)
+        params["auto_patience"] = max(20, min(60, round(params["epochs"] * 0.1)))
+    return params
+
+
+def _worker_capabilities(row) -> dict:
+    try:
+        caps = json.loads(row["capabilities"] or "{}") if row is not None else {}
+    except Exception:
+        caps = {}
+    return caps if isinstance(caps, dict) else {}
+
+
+def _worker_supports_auto_best(row) -> bool:
+    return _worker_capabilities(row).get("auto_best") is True
 
 
 def _clean_text(value, limit: int, default: str = "") -> str:
@@ -464,6 +499,56 @@ def register_remote_routes(app, helpers: dict) -> None:
         if cond is not None:
             with cond:
                 cond.notify_all()
+
+    def apply_model_release_update(job_id: str, patch: dict, message: str = "") -> None:
+        """模型发布后台线程（manager）把最新发布状态合并回任务的 result.model_release。"""
+        # 该回调由发布线程调用，不在请求上下文内；get_db() 依赖 Flask 应用上下文。
+        with app.app_context():
+            con = get_db()
+            now = utc_now()
+            with immediate(con):
+                job = con.execute("SELECT * FROM remote_jobs WHERE id=?", (job_id,)).fetchone()
+                if job is None:
+                    return
+                try:
+                    result = json.loads(job["result"] or "{}")
+                except Exception:
+                    result = {}
+                if not isinstance(result, dict):
+                    result = {}
+                old = result.get("model_release") if isinstance(result.get("model_release"), dict) else {}
+                merged = dict(old)
+                merged.update(patch or {})
+                result["model_release"] = merged
+                try:
+                    result_json = json.dumps(result, ensure_ascii=False)[:8000]
+                except Exception:
+                    result_json = job["result"]
+                text = _clean_text(message, 300) or job["message"]
+                con.execute(
+                    "UPDATE remote_jobs SET result=?, message=?, updated_at=? WHERE id=?",
+                    (result_json, text, now, job_id),
+                )
+                log_event(con, job_id, "model_release", text, {"model_release": merged})
+
+    def model_publish_metadata(job, result: dict) -> dict:
+        try:
+            params = json.loads(job["params"] or "{}")
+        except Exception:
+            params = {}
+        rel = result.get("model_release") if isinstance(result.get("model_release"), dict) else {}
+        meta = {key: result.get(key) for key in (
+            "best_epoch", "epochs", "requested_epochs", "early_stopped", "auto_best",
+            "best_fitness", "patience", "metrics", "model_imgsz",
+        ) if result.get(key) is not None}
+        meta["metrics"] = result.get("metrics") or {}
+        meta["params"] = params
+        meta["worker_direct_error"] = str(rel.get("worker_direct_error") or "")
+        return meta
+
+    manager_for_update = app.extensions.get("model_release_manager")
+    if manager_for_update is not None:
+        manager_for_update.on_update = apply_model_release_update
 
     def log_event(con, job_id: str, kind: str, message: str = "", data=None) -> None:
         try:
@@ -646,13 +731,23 @@ def register_remote_routes(app, helpers: dict) -> None:
                         (worker["id"],),
                     ).fetchone()
                     if job_row is None:
-                        # 2) 指定给本节点的排队任务优先，其次是任意节点的排队任务
-                        candidate = con.execute(
+                        # 2) 指定给本节点的排队任务优先，其次是任意节点的排队任务；
+                        #    自动寻优任务只派给声明 auto_best 能力的节点，避免旧节点静默忽略。
+                        candidates = con.execute(
                             "SELECT * FROM remote_jobs WHERE status='queued' AND (worker_id=? OR worker_id IS NULL) "
-                            "ORDER BY CASE WHEN worker_id=? THEN 0 ELSE 1 END, created_at LIMIT 1",
+                            "ORDER BY CASE WHEN worker_id=? THEN 0 ELSE 1 END, created_at",
                             (worker["id"], worker["id"]),
-                        ).fetchone()
-                        if candidate is not None:
+                        ).fetchall()
+                        worker_caps = _worker_capabilities(worker)
+                        for candidate in candidates:
+                            try:
+                                candidate_params = json.loads(candidate["params"] or "{}")
+                            except Exception:
+                                candidate_params = {}
+                            if (candidate["worker_id"] is None and isinstance(candidate_params, dict)
+                                    and candidate_params.get("auto_best") is True
+                                    and worker_caps.get("auto_best") is not True):
+                                continue
                             cur = con.execute(
                                 "UPDATE remote_jobs SET worker_id=?, status='dispatched', updated_at=? "
                                 "WHERE id=? AND status='queued'",
@@ -661,6 +756,7 @@ def register_remote_routes(app, helpers: dict) -> None:
                             if cur.rowcount == 1:
                                 log_event(con, candidate["id"], "dispatched", f"已派发到节点 {worker['name']}")
                                 job_row = con.execute("SELECT * FROM remote_jobs WHERE id=?", (candidate["id"],)).fetchone()
+                                break
                     touch_worker(con, worker["id"])
                 if job_row is not None:
                     return jsonify({"type": "job", "job": worker_job_payload(job_row), "server_time": now})
@@ -686,6 +782,19 @@ def register_remote_routes(app, helpers: dict) -> None:
         job_id = str(body.get("job_id") or "")
         cancel_requested = False
         resources = normalize_resources(body.get("resources"))
+        caps = body.get("capabilities")
+        if isinstance(caps, str):
+            try:
+                caps = json.loads(caps)
+            except Exception:
+                caps = None
+        caps_json = ""
+        if isinstance(caps, dict):
+            try:
+                caps_json = json.dumps(caps, ensure_ascii=False)[:4000]
+                json.loads(caps_json)
+            except Exception:
+                caps_json = ""
         resources_json = ""
         if resources is not None:
             resources["received_at"] = utc_now()
@@ -694,6 +803,8 @@ def register_remote_routes(app, helpers: dict) -> None:
                 resources_json = ""
         with immediate(con):
             touch_worker(con, worker["id"])
+            if caps_json:
+                con.execute("UPDATE remote_workers SET capabilities=? WHERE id=?", (caps_json, worker["id"]))
             if resources_json:
                 con.execute("UPDATE remote_workers SET resources=? WHERE id=?", (resources_json, worker["id"]))
             if job_id and JOB_ID_RE.match(job_id):
@@ -704,6 +815,29 @@ def register_remote_routes(app, helpers: dict) -> None:
                 if job is not None:
                     cancel_requested = bool(job["cancel_requested"]) or job["status"] == "cancelled"
         return jsonify({"ok": True, "cancel_requested": cancel_requested, "server_time": utc_now()})
+
+    @app.get("/api/remote/worker/jobs/<job_id>/cancel-check")
+    def api_remote_worker_cancel_check(job_id: str):
+        """训练子进程高频调用的轻量取消检查：只返回取消/终态标记，不更新进度。"""
+        worker = auth_worker()
+        if worker is None:
+            return unauthorized()
+        if not JOB_ID_RE.match(job_id or ""):
+            return jsonify({"error": "任务不存在"}), 404
+        con = get_db()
+        job = con.execute(
+            "SELECT cancel_requested, status FROM remote_jobs WHERE id=? AND worker_id=?",
+            (job_id, worker["id"]),
+        ).fetchone()
+        if job is None:
+            return jsonify({"error": "任务不存在或未分配给当前节点"}), 404
+        return jsonify({
+            "ok": True,
+            "cancel_requested": bool(job["cancel_requested"]) or job["status"] == "cancelled",
+            "already_terminal": job["status"] in REMOTE_TERMINAL_STATUSES,
+            "status": job["status"],
+            "server_time": utc_now(),
+        })
 
     @app.post("/api/remote/worker/jobs/<job_id>/status")
     def api_remote_worker_job_status(job_id: str):
@@ -720,6 +854,7 @@ def register_remote_routes(app, helpers: dict) -> None:
         now = utc_now()
         outcome = {"ok": True, "cancel_requested": False, "already_terminal": False}
         notify = False
+        publish_meta = None
         with immediate(con):
             job = con.execute(
                 "SELECT * FROM remote_jobs WHERE id=? AND worker_id=?", (job_id, worker["id"])
@@ -791,6 +926,10 @@ def register_remote_routes(app, helpers: dict) -> None:
                 outcome["status"] = "done"
                 notify = True
                 remove_dataset(job_id)
+                if isinstance(result, dict):
+                    rel = result.get("model_release")
+                    if isinstance(rel, dict) and rel.get("status") == "server_received":
+                        publish_meta = {"job_id": job_id, "metadata": model_publish_metadata(job, result)}
             elif status == "error":
                 error = _clean_text(body.get("error") or body.get("message"), 600, "远程训练失败")
                 con.execute(
@@ -813,6 +952,10 @@ def register_remote_routes(app, helpers: dict) -> None:
                 remove_dataset(job_id)
         if notify:
             notify_workers()
+        if publish_meta is not None:
+            manager = app.extensions.get("model_release_manager")
+            if manager is not None:
+                manager.start_publish(publish_meta["job_id"], publish_meta["metadata"])
         return jsonify(outcome)
 
     @app.get("/api/remote/worker/jobs/<job_id>/dataset")
@@ -840,6 +983,46 @@ def register_remote_routes(app, helpers: dict) -> None:
                              conditional=False, max_age=0)
         response.headers["Cache-Control"] = "private, no-store"
         return response
+
+    @app.post("/api/remote/worker/jobs/<job_id>/model")
+    def api_remote_worker_job_model(job_id: str):
+        """训练端直传 GitHub 失败后，回传模型权重到 Collaboration 服务端。"""
+        worker = auth_worker()
+        if worker is None:
+            return unauthorized()
+        if not JOB_ID_RE.match(job_id or ""):
+            return jsonify({"error": "任务不存在"}), 404
+        con = get_db()
+        job = con.execute(
+            "SELECT id, status, worker_id FROM remote_jobs WHERE id=? AND worker_id=?",
+            (job_id, worker["id"]),
+        ).fetchone()
+        if job is None:
+            return jsonify({"error": "任务不存在或未分配给当前节点"}), 404
+        touch_worker(con, worker["id"])
+        if job["status"] in REMOTE_TERMINAL_STATUSES:
+            return jsonify({"error": "任务已结束，不再接收模型文件"}), 409
+        manager = app.extensions.get("model_release_manager")
+        if manager is None or not manager.enabled:
+            return jsonify({"error": "服务端模型发布未启用"}), 503
+        try:
+            info = manager.store_upload(
+                job_id, request.stream,
+                request.headers.get("X-Model-Size", ""),
+                request.headers.get("X-Model-Sha256", ""),
+            )
+        except ModelUploadError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except OSError as exc:
+            return jsonify({"error": "保存模型文件失败：" + _clean_text(exc, 200)}), 500
+        now = utc_now()
+        with immediate(con):
+            log_event(con, job_id, "model_uploaded", "模型权重已回传到 Collaboration 服务端", info)
+            con.execute(
+                "UPDATE remote_jobs SET message=?, updated_at=? WHERE id=?",
+                ("模型权重已回传，等待服务端发布…", now, job_id),
+            )
+        return jsonify({"ok": True, **info}), 201
 
     @app.post("/api/remote/worker/revoke")
     def api_remote_worker_revoke():
@@ -1013,7 +1196,7 @@ def register_remote_routes(app, helpers: dict) -> None:
             except Exception:
                 return jsonify({"error": "params 需为 JSON"}), 400
         else:
-            raw_params = {k: request.form.get(k) for k in ("epochs", "imgsz", "batch", "val_ratio", "device", "model") if request.form.get(k) not in (None, "")}
+            raw_params = {k: request.form.get(k) for k in ("epochs", "imgsz", "batch", "val_ratio", "device", "model", "auto_best") if request.form.get(k) not in (None, "")}
         try:
             params = validate_job_params(raw_params)
         except RemoteError as exc:
@@ -1021,10 +1204,12 @@ def register_remote_routes(app, helpers: dict) -> None:
         preferred_worker = _clean_text(request.form.get("worker_id"), 32)
         if preferred_worker:
             w = con.execute(
-                "SELECT id FROM remote_workers WHERE id=? AND enabled=1 AND revoked_at IS NULL", (preferred_worker,)
+                "SELECT id, capabilities FROM remote_workers WHERE id=? AND enabled=1 AND revoked_at IS NULL", (preferred_worker,)
             ).fetchone()
             if w is None:
                 return jsonify({"error": "指定的训练节点不存在或已停用"}), 400
+            if params.get("auto_best") and not _worker_supports_auto_best(w):
+                return jsonify({"error": "所选训练节点不支持一键训练到最佳，请先升级并重启训练端"}), 400
         upload = request.files.get("dataset")
         if upload is None or not (upload.filename or "").strip():
             return jsonify({"error": "请随任务上传标注数据集 zip"}), 400
@@ -1221,7 +1406,7 @@ def register_remote_routes(app, helpers: dict) -> None:
         else:
             raw_params = {
                 k: request.form.get(k)
-                for k in ("epochs", "imgsz", "batch", "val_ratio", "device", "model", "dataset_source")
+                for k in ("epochs", "imgsz", "batch", "val_ratio", "device", "model", "dataset_source", "auto_best")
                 if request.form.get(k) not in (None, "")
             }
         try:
@@ -1236,6 +1421,8 @@ def register_remote_routes(app, helpers: dict) -> None:
             ).fetchone()
             if worker_row is None:
                 return jsonify({"error": "指定的训练节点不存在或已停用"}), 400
+            if params.get("auto_best") and not _worker_supports_auto_best(worker_row):
+                return jsonify({"error": "所选训练节点不支持一键训练到最佳，请先升级并重启训练端"}), 400
         dataset_source = params["dataset_source"]
         if dataset_source == "local" and not preferred_worker:
             return jsonify({"error": "使用训练端本地数据集时必须指定训练节点"}), 400
@@ -1287,7 +1474,10 @@ def register_remote_routes(app, helpers: dict) -> None:
                     pass
                 return jsonify({"error": "数据集保存失败"}), 500
         now = utc_now()
-        message = "等待训练节点领取本机数据集任务" if dataset_source == "local" else "等待训练节点领取"
+        if params.get("auto_best"):
+            message = "等待支持自动寻优的训练节点领取"
+        else:
+            message = "等待训练节点领取本机数据集任务" if dataset_source == "local" else "等待训练节点领取"
         try:
             with immediate(con):
                 con.execute(

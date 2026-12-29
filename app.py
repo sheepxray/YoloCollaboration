@@ -36,6 +36,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from release_pipeline import ReleaseManager, public_release_config, read_json
+from model_release_manager import ModelReleaseManager
 from remote_training import (
     REMOTE_MACHINE_ENDPOINTS,
     REMOTE_SCHEMA,
@@ -410,7 +411,7 @@ def create_app(
     release = {
         "enabled": False,
         "repository": os.environ.get("YOLO_RELEASE_REPO", "sheepxray/YoloCollaboration"),
-        "frp_host": os.environ.get("YOLO_RELEASE_HOST", "frp-six.com"),
+        "frp_host": os.environ.get("YOLO_RELEASE_HOST", "frp-shy.com"),
         "frp_port": int(os.environ.get("YOLO_RELEASE_PORT", "51376")),
         "frp_user": os.environ.get("YOLO_RELEASE_USER", "shwx52"),
         "remote_root": os.environ.get("YOLO_RELEASE_REMOTE_ROOT", "C:/ProgramData/YoloRelease"),
@@ -432,6 +433,19 @@ def create_app(
         release.update(release_config)
     release.update(root=str(data / "releases"), uploads_dir=str(data / "uploads"), db_path=str(data / "yolo.db"))
     app.config["RELEASE_CONFIG"] = release
+    model_release = dict(release)
+    model_release.update({
+        "enabled": (
+            os.environ.get("YOLO_MODEL_RELEASE_ENABLED", "1") == "1"
+            and bool(release.get("enabled"))
+        ),
+        "repository": os.environ.get("YOLO_MODEL_RELEASE_REPO", "sheepxray/YoloTrain"),
+        "remote_root": os.environ.get("YOLO_MODEL_RELEASE_REMOTE_ROOT", "C:/ProgramData/YoloModelRelease"),
+        "root": str(data / "models"),
+        # 模型发布默认先经 FRP 送 Home 发布节点，失败再由服务端直传 GitHub 兜底。
+        "github_direct_enabled": os.environ.get("YOLO_MODEL_GITHUB_DIRECT", "1") == "1",
+    })
+    app.config["MODEL_RELEASE_CONFIG"] = model_release
     key = secret_key or os.environ.get("YOLO_SECRET_KEY", "").strip()
     if not key:
         key_file = data / "secret.key"
@@ -448,11 +462,13 @@ def create_app(
                 pass
     app.secret_key = key
     init_storage(app, admin_password)
-    register_routes(app)
     app.extensions["release_manager"] = ReleaseManager(release, UPLOAD_LOCK)
+    app.extensions["model_release_manager"] = ModelReleaseManager(model_release, None)
     app.extensions["remote_condition"] = threading.Condition()
     app.extensions["remote_register_lock"] = threading.Lock()
     app.extensions["remote_register_failures"] = []
+    # 远程训练路由注册时会把模型发布进度回调挂到 model_release_manager，需先初始化扩展。
+    register_routes(app)
     return app
 
 
@@ -1487,7 +1503,7 @@ def register_routes(app: Flask) -> None:
             "repository", "tag", "asset_name", "progress", "image_count", "box_count",
             "class_count", "size", "sha256", "release_url", "error", "remote_status",
             "remote_attempt", "transfer_attempt", "published_at",
-            "upload_route", "upload_attempt", "direct_error", "mode", "completed_at",
+            "upload_route", "upload_attempt", "direct_error", "frp_error", "mode", "completed_at",
         )
         return {key: job.get(key) for key in allowed if key in job}
 

@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>YOLO 协作标注站</title>
-  <link rel="stylesheet" href="static/style.css">
-  <script src="static/app.js" defer></script>
+  <link rel="stylesheet" href="static/style.css?v=20261229a">
+  <script src="static/app.js?v=20261229a" defer></script>
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -148,8 +148,8 @@
         <div class="admin-head-actions">
           <button id="adminRefreshBtn" class="btn ghost" type="button">刷新数据</button>
           <div class="release-action-group" role="group" aria-label="打包方式">
-            <button id="exportZipBtn" class="btn primary" type="button">直传 GitHub</button>
-            <button id="releaseFrpBtn" class="btn ghost" type="button">经 FRP 发布</button>
+            <button id="exportZipBtn" class="btn primary" type="button">发布到 GitHub（FRP 优先）</button>
+            <button id="releaseFrpBtn" class="btn ghost" type="button">仅经 FRP 发布</button>
             <button id="releaseDownloadBtn" class="btn ghost" type="button">打包下载 ZIP</button>
           </div>
         </div>
@@ -194,7 +194,10 @@
           <div id="releaseError" class="release-error hidden" role="alert"></div>
           <div class="release-foot">
             <span id="releaseDestination" class="muted small">打包目标读取中…</span>
-            <a id="releaseLink" class="release-link hidden" target="_blank" rel="noopener noreferrer">查看 GitHub Release →</a>
+            <div class="release-link-group">
+              <a id="releaseLink" class="release-link hidden" target="_blank" rel="noopener noreferrer">查看 GitHub Release →</a>
+              <a id="releaseProxyLink" class="release-download-btn hidden" target="_blank" rel="noopener noreferrer">直接下载数据集 ZIP ↓</a>
+            </div>
           </div>
         </div>
       </section>
@@ -438,8 +441,10 @@
           </div>
           <div class="rm-job-actions">
             <button id="rmJobCreateBtn" class="btn primary" type="submit">下发训练任务</button>
+            <button id="rmJobAutoBestBtn" class="btn" type="button" title="自动把轮次上限提高到至少 300，验证指标连续多轮无提升时早停，并按验证集 mAP 保留最优权重">一键训练到最佳</button>
             <span id="rmJobCreateHint" class="muted small">请选择在线的 YoloTrain 训练节点；本机数据集模式会用该节点当前已标注图片按 val 比例即时切分。</span>
           </div>
+          <p class="muted small rm-auto-best-note">「一键训练到最佳」：自动寻优模式至少训练 300 轮上限，验证指标连续无提升时早停，最终保留验证集 mAP 最优的 best.pt 权重。</p>
         </form>
       </section>
 
