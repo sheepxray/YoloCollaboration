@@ -442,7 +442,7 @@ def create_app(
         "repository": os.environ.get("YOLO_MODEL_RELEASE_REPO", "sheepxray/YoloTrain"),
         "remote_root": os.environ.get("YOLO_MODEL_RELEASE_REMOTE_ROOT", "C:/ProgramData/YoloModelRelease"),
         "root": str(data / "models"),
-        # 模型发布默认先经 FRP 送 Home 发布节点，失败再由服务端直传 GitHub 兜底。
+        # 模型发布默认先经 Home 发布节点，失败再由服务端直传 GitHub 兜底。
         "github_direct_enabled": os.environ.get("YOLO_MODEL_GITHUB_DIRECT", "1") == "1",
     })
     app.config["MODEL_RELEASE_CONFIG"] = model_release

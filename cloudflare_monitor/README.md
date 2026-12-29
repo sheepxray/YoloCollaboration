@@ -24,7 +24,7 @@ Worker 路由：`GET /api/status`、`GET /api/history?range=1h|6h|24h|7d|30d`、
 
 `https://relaydsh.sadcgame.top/collaboration/` 主动检查 → 阿里云本机直接通过 HTTP/3 将结果 POST 到 `https://yolo-status.sheepxray.workers.dev/ingest`。
 
-这条上报链路不经过 Windows、反向 SSH 隧道、阿里云 Nginx 中继，也不经过 FRP。即使 Windows 关机、断网或隧道中断，阿里云仍能独立上报自己的检查结果。`http3_addresses` 固定 Cloudflare 的真实 anycast 地址（避免使用受污染的本地 DNS 结果），TLS 证书仍按 `yolo-status.sheepxray.workers.dev` 校验。HTTP/3 依赖 `agent/requirements-http3.txt` 中的 aioquic，部署时安装到 `/opt/yolo-cloud-probe/vendor`；探测本机公网入口的 HTTP 请求仍使用 Python 标准库，只有上报走 HTTP/3。
+这条上报链路不经过 Windows、反向 SSH 隧道、阿里云 Nginx 中继，也不经过 Home。即使 Windows 关机、断网或隧道中断，阿里云仍能独立上报自己的检查结果。`http3_addresses` 固定 Cloudflare 的真实 anycast 地址（避免使用受污染的本地 DNS 结果），TLS 证书仍按 `yolo-status.sheepxray.workers.dev` 校验。HTTP/3 依赖 `agent/requirements-http3.txt` 中的 aioquic，部署时安装到 `/opt/yolo-cloud-probe/vendor`；探测本机公网入口的 HTTP 请求仍使用 Python 标准库，只有上报走 HTTP/3。
 
 Windows 标注主机的探针也使用同一 HTTP/3 直报配置（`C:\ProgramData\YoloCollaboration\monitor\cloud\vendor`，由原任务解释器 `E:\yolo11n\_deps\python.exe` 加载），因为传统 HTTPS 到 `workers.dev` 会间歇 TLS 重置或超时。Windows 的延迟和 HTTP 状态仍然只代表它对本机 `http://127.0.0.1:7871/collaboration/` 的真实检查；它不代替阿里云检查公网入口。
 
@@ -87,7 +87,7 @@ tail -n 30 /var/log/yolo-cloud-probe/probe.log
 - 阿里云独立 HTTP/3 部署：`/opt/yolo-cloud-probe/cloud_probe_agent.py` 与 root 只读的 `vendor/`，配置 `/etc/yolo-cloud-probe/config.json` 将 `endpoint` 指向 Worker 的 `/ingest`，设置 `"transport":"http3"`、`http3_addresses` 和保持 root:yolo-monitor 0640 的原 token。更新后运行 `python3 -B -s /opt/yolo-cloud-probe/cloud_probe_agent.py --config /etc/yolo-cloud-probe/config.json --once`，成功日志应包含 `sample ... result=ok` 且不带 `report failed`。
 - 生产部署后可从阿里云本机验证：`curl --resolve relaydsh.sadcgame.top:443:127.0.0.1 https://relaydsh.sadcgame.top/yolo-status/api/status`。若配置刚重载，旧 Nginx worker 可能短暂继续响应旧路由，重试或等待其退出即可。
 - Agent 也支持 `tcp://127.0.0.1:PORT`，用于没有本机 HTTP 服务的主机；TCP 路径上报 `http_status=null`，只记录真实握手的成功或失败，页面显示“TCP 已连通”或对应错误。
-- frp 主机是打包文件上传链路：标注数据打包后经 `frp-shy.com:51376` 传到发布主机，再由发布主机校验并上传到 GitHub Release。探针位于 `C:\ProgramData\YoloCloudMonitorProbe`，以 `SYSTEM` 登录时启动；凭据只保存在该目录的受限配置中。它从本机发起 TCP 握手并主动上报，因此主机、agent 或到 Cloudflare 的链路中断都会在 90 秒后显示离线。
+- Home 主机是打包文件上传链路：标注数据打包后经 `frp-shy.com:51376` 传到 Home 发布主机，再由 Home 发布主机校验并上传到 GitHub Release。探针位于 `C:\ProgramData\YoloCloudMonitorProbe`，以 `SYSTEM` 登录时启动；凭据只保存在该目录的受限配置中。它从本机发起 TCP 握手并主动上报，因此主机、agent 或到 Cloudflare 的链路中断都会在 90 秒后显示离线。
 - 正常四路状态为 `overall=healthy, online=4, total=4`。无有效 token 的代理上报应返回 401；GET 上报路径应为 404。
 
 ## 站内「服务监控」与外部状态页的区别

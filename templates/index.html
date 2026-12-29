@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>YOLO 协作标注站</title>
-  <link rel="stylesheet" href="static/style.css?v=20261229a">
-  <script src="static/app.js?v=20261229a" defer></script>
+  <link rel="stylesheet" href="static/style.css?v=20261230a">
+  <script src="static/app.js?v=20261230a" defer></script>
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -148,8 +148,8 @@
         <div class="admin-head-actions">
           <button id="adminRefreshBtn" class="btn ghost" type="button">刷新数据</button>
           <div class="release-action-group" role="group" aria-label="打包方式">
-            <button id="exportZipBtn" class="btn primary" type="button">发布到 GitHub（FRP 优先）</button>
-            <button id="releaseFrpBtn" class="btn ghost" type="button">仅经 FRP 发布</button>
+            <button id="exportZipBtn" class="btn primary" type="button">发布到 GitHub（Home 优先）</button>
+            <button id="releaseFrpBtn" class="btn ghost" type="button">仅经 Home 发布</button>
             <button id="releaseDownloadBtn" class="btn ghost" type="button">打包下载 ZIP</button>
           </div>
         </div>
@@ -180,7 +180,7 @@
           <div class="release-heading">
             <span class="eyebrow">DATASET RELEASE</span>
             <h2 id="releaseTitle">打包并发布到 GitHub</h2>
-            <p class="muted small">三种方式都会在标注服务器后台生成同一类快照，只包含已标定且未进入回收池的照片。直传失败会自动经 FRP 回退；FRP 发布与浏览器下载需要确认。</p>
+            <p class="muted small">三种方式都会在标注服务器后台生成同一类快照，只包含已标定且未进入回收池的照片。直传失败会自动经 Home 回退；Home 发布与浏览器下载需要确认。</p>
           </div>
           <span id="releaseBadge" class="release-badge idle"><i></i>尚未打包</span>
         </div>
@@ -336,7 +336,7 @@
         <div>
           <span class="eyebrow">SERVICE HEALTH</span>
           <h1>服务监控</h1>
-          <p class="muted">以阿里云、局域网标注主机和 FRP 发布主机的探针心跳为准，查看实时在线状态与历史可用性。</p>
+          <p class="muted">以阿里云、局域网标注主机和 Home 发布主机的探针心跳为准，查看实时在线状态与历史可用性。</p>
         </div>
         <div class="admin-head-actions monitor-head-actions">
           <span id="monitorLiveBadge" class="monitor-live"><i></i>实时更新 · 每 5 秒</span>

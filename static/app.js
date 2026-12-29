@@ -1673,8 +1673,8 @@ function renderReleasePanel() {
     if (job.size > 0) chips.push('<span class="release-chip">数据包 <b>' + releaseSize(job.size) + '</b></span>');
     if (job.tag) chips.push('<span class="release-chip">标签 <b>' + esc(job.tag) + '</b></span>');
     if (job.upload_route === 'direct' && !published && job.mode !== 'download') chips.push('<span class="release-chip"><b>服务端直传 GitHub</b></span>');
-    if (job.upload_route === 'direct' && job.frp_error) chips.push('<span class="release-chip"><b>' + (published ? 'FRP 失败后服务端直传成功' : '服务端直传备用线路') + '</b></span>');
-    else if (job.upload_route === 'frp' && job.mode !== 'download') chips.push('<span class="release-chip"><b>' + (published ? '已通过 FRP 线路发布' : 'FRP 线路') + '</b></span>');
+    if (job.upload_route === 'direct' && job.frp_error) chips.push('<span class="release-chip"><b>' + (published ? 'Home 失败后服务端直传成功' : '服务端直传备用线路') + '</b></span>');
+    else if (job.upload_route === 'frp' && job.mode !== 'download') chips.push('<span class="release-chip"><b>' + (published ? '已通过 Home 线路发布' : 'Home 线路') + '</b></span>');
     if (job.mode === 'download') chips.push('<span class="release-chip"><b>浏览器下载 · 不上传 GitHub</b></span>');
     if (job.release_url) chips.push('<span class="release-chip"><b>' + (published ? '已发布到 GitHub' : '远端处理中') + '</b></span>');
     const when = releaseTime(job.published_at || job.completed_at || job.updated_at);
@@ -1683,18 +1683,18 @@ function renderReleasePanel() {
   $('#releaseMeta').innerHTML = chips.join('');
   const err = $('#releaseError');
   const fallbackNote = job && job.frp_error && job.upload_route === 'direct'
-    ? 'FRP 线路未成功，已自动改用服务端直传 GitHub：' + job.frp_error : '';
+    ? 'Home 线路未成功，已自动改用服务端直传 GitHub：' + job.frp_error : '';
   err.classList.toggle('hidden', !failed && !fallbackNote && !(cfg && !cfg.enabled));
   err.textContent = failed ? (job.error || '后台任务失败，请查看服务日志') : (fallbackNote || (cfg && !cfg.enabled ? 'GitHub 自动发布尚未启用，仍可使用“打包下载 ZIP”。' : ''));
 
   const dest = $('#releaseDestination');
   const repo = (cfg && cfg.repository) || 'sheepxray/YoloCollaboration';
   dest.textContent = job && job.mode === 'download'
-    ? '打包位置 192.168.3.25 → 打包完成后由浏览器下载 ZIP，不上传 GitHub'
+    ? '打包位置 ChromeBook → 打包完成后由浏览器下载 ZIP，不上传 GitHub'
     : job && job.mode === 'frp'
-      ? '打包位置 192.168.3.25 → FRP 发布主机 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + ' → ' + repo
+      ? '打包位置 ChromeBook → Home 发布主机 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + ' → ' + repo
       : cfg && cfg.enabled
-      ? '打包位置 ChromeBook → 默认经 FRP 发布主机 Home → ' + repo + '（FRP 失败自动由 ChromeBook 直传 GitHub）'
+      ? '打包位置 ChromeBook → 默认经 Home 发布 → ' + repo + '（Home 失败自动由 ChromeBook 直传 GitHub）'
       : '目标仓库 ' + repo + ' · GitHub 自动发布尚未启用';
   const link = $('#releaseLink');
   const validLink = published && /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(job.release_url || '');
@@ -1736,14 +1736,14 @@ function renderReleasePanel() {
     directBtn.title = busy ? '后台正在处理当前打包任务'
       : !loaded ? '正在读取发布配置'
         : !cfg.enabled || !cfg.direct_enabled ? '当前未启用 Windows 直传 GitHub'
-          : !hasData ? '当前没有已标定照片' : '后台打包后默认经 FRP 发布到 Home；FRP 失败会自动由 ChromeBook 直传 GitHub';
+          : !hasData ? '当前没有已标定照片' : '后台打包后默认经 Home 发布；Home 失败会自动由 ChromeBook 直传 GitHub';
   }
   const frpBtn = $('#releaseFrpBtn');
   if (frpBtn) {
     frpBtn.disabled = busy || !hasData || !loaded || !cfg.enabled;
     frpBtn.title = busy ? '后台正在处理当前打包任务'
       : !loaded ? '正在读取发布配置'
-        : !cfg.enabled ? 'FRP 发布尚未启用'
+        : !cfg.enabled ? 'Home 发布尚未启用'
           : !hasData ? '当前没有已标定照片' : '确认后仅经 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + ' 发布，不使用直传兜底';
   }
   const downloadBtn = $('#releaseDownloadBtn');
@@ -1833,10 +1833,10 @@ async function exportZip(mode = 'auto') {
   const repo = cfg.repository || 'sheepxray/YoloCollaboration';
   const snapshotNote = '此次快照包含点击时已标定且未进入回收池的 ' + count + ' 张照片；之后的修改不会进入本包。';
   if (mode === 'frp') {
-    const note = '将只经 FRP 线路发布：由 ChromeBook 把本次 ZIP 发送到 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + '，再由 Home 发布主机上传到 GitHub ' + repo + ' 的 Release。';
-    if (!confirm('确认强制经 FRP 发布当前数据？\n\n' + note + '\n\n' + snapshotNote)) return;
+    const note = '将只经 Home 线路发布：由 ChromeBook 把本次 ZIP 发送到 ' + ((cfg && cfg.frp_host) || 'frp-shy.com') + '，再由 Home 发布主机上传到 GitHub ' + repo + ' 的 Release。';
+    if (!confirm('确认强制经 Home 发布当前数据？\n\n' + note + '\n\n' + snapshotNote)) return;
   } else if (mode === 'download') {
-    const note = '只在 192.168.3.25 后台打包，完成后自动由当前浏览器下载 ZIP，不会上传到 GitHub。大包请保持此页面打开并预留磁盘空间。';
+    const note = '只在 ChromeBook 后台打包，完成后自动由当前浏览器下载 ZIP，不会上传到 GitHub。大包请保持此页面打开并预留磁盘空间。';
     if (!confirm('确认打包并下载 ZIP？\n\n' + note + '\n\n' + snapshotNote)) return;
   }
   S.releaseSubmitting = true;
@@ -1856,9 +1856,9 @@ async function exportZip(mode = 'auto') {
         if (maybeTriggerPendingReleaseDownload()) toast('ZIP 已打包完成，正在开始浏览器下载', 4400);
         else toast('已开始后台打包，完成后将自动下载 ZIP', 4200);
       } else if (mode === 'frp') {
-        toast('已开始后台打包，将仅经 FRP 发布', 3800);
+        toast('已开始后台打包，将仅经 Home 发布', 3800);
       } else {
-        toast('已开始后台打包，默认经 FRP 发布，失败自动由服务端直传 GitHub', 3800);
+        toast('已开始后台打包，默认经 Home 发布，失败自动由服务端直传 GitHub', 3800);
       }
     }
   } finally {
@@ -2410,13 +2410,13 @@ function renderRemoteJobDetail() {
       worker_direct_failed: '训练端直传失败，回传服务端',
       server_received: '已回传服务端，等待发布',
       server_direct_uploading: '服务端直传 GitHub 中',
-      frp_uploading: '通过 FRP 线路上传中',
+      frp_uploading: '通过 Home 线路上传中',
       awaiting_release: '等待发布节点上传 GitHub',
       published: '已发布到 GitHub Release',
       failed: '模型发布失败',
       skipped: '服务端模型发布已跳过',
     }[rel.status] || rel.status || '—';
-    const routeText = { worker_direct: '训练端直传 GitHub（旧路线）', server: '回传 Collaboration 服务端', server_direct: '服务端直传 GitHub', frp: 'FRP 线路发布' }[rel.route] || '—';
+    const routeText = { worker_direct: '训练端直传 GitHub（旧路线）', server: '回传 Collaboration 服务端', server_direct: '服务端直传 GitHub', frp: 'Home 线路发布' }[rel.route] || '—';
     const releaseUrl = String(rel.release_url || '');
     const safeUrl = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/tag\/[^\s]+$/.test(releaseUrl) ? releaseUrl : '';
     let relHtml = '<div class="rm-detail-block"><h4>模型保存</h4><dl class="rm-dl">' +
@@ -2428,7 +2428,7 @@ function renderRemoteJobDetail() {
     if (rel.size) relHtml += '<dt>文件大小</dt><dd>' + esc(releaseSize(rel.size)) + '</dd>';
     if (rel.sha256) relHtml += '<dt>SHA-256</dt><dd><code>' + esc(rel.sha256) + '</code></dd>';
     if (rel.worker_direct_error) relHtml += '<dt>训练端直传失败原因</dt><dd>' + esc(rel.worker_direct_error) + '</dd>';
-    if (rel.frp_error) relHtml += '<dt>FRP 线路失败原因</dt><dd>' + esc(rel.frp_error) + '</dd>';
+    if (rel.frp_error) relHtml += '<dt>Home 线路失败原因</dt><dd>' + esc(rel.frp_error) + '</dd>';
     if (rel.server_direct_error) relHtml += '<dt>服务端直传失败原因</dt><dd>' + esc(rel.server_direct_error) + '</dd>';
     if (rel.error) relHtml += '<dt>错误</dt><dd>' + esc(rel.error) + '</dd>';
     const directUrl = safeUrl
@@ -2677,6 +2677,57 @@ async function copyRemotePairCode() {
   toast(ok ? '配对码已复制' : '复制未成功，请手动选择配对码复制');
 }
 
+// 远程训练管理端统一使用页面内确认弹窗：Firefox 原生 window.confirm 被勾选
+// “禁止此页面创建更多对话框”后会静默返回 false，导致“点删除没反应”。
+function rmConfirm(message, options = {}) {
+  return new Promise(resolve => {
+    const old = document.getElementById('rmConfirmModal');
+    if (old) old.remove();
+    const modal = document.createElement('div');
+    modal.id = 'rmConfirmModal';
+    modal.className = 'rm-confirm-modal';
+    modal.innerHTML =
+      '<section class="rm-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="rmConfirmTitle" aria-describedby="rmConfirmMsg">' +
+        '<div class="rm-confirm-head">' +
+          '<h3 id="rmConfirmTitle">' + esc(options.title || '请确认操作') + '</h3>' +
+          '<p id="rmConfirmMsg" class="rm-confirm-msg"></p>' +
+        '</div>' +
+        '<div class="rm-confirm-actions">' +
+          '<button type="button" class="btn ghost" data-rm-confirm="cancel">' + esc(options.cancelText || '取消') + '</button>' +
+          '<button type="button" class="btn danger" data-rm-confirm="ok">' + esc(options.confirmText || '确定') + '</button>' +
+        '</div>' +
+      '</section>';
+    modal.querySelector('#rmConfirmMsg').textContent = message;
+    let done = false;
+    const finish = ok => {
+      if (done) return;
+      done = true;
+      document.removeEventListener('keydown', onKey, true);
+      modal.remove();
+      resolve(ok);
+    };
+    const onKey = ev => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        finish(false);
+      }
+    };
+    modal.addEventListener('click', ev => {
+      if (ev.target === modal) {
+        finish(false);
+        return;
+      }
+      const btn = ev.target.closest('[data-rm-confirm]');
+      if (!btn) return;
+      finish(btn.dataset.rmConfirm === 'ok');
+    });
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(modal);
+    const okBtn = modal.querySelector('[data-rm-confirm="ok"]');
+    if (okBtn) okBtn.focus();
+  });
+}
+
 async function onRemoteClick(ev) {
   const btn = ev.target.closest('[data-rm-action]');
   if (!btn) return;
@@ -2685,32 +2736,32 @@ async function onRemoteClick(ev) {
   if (action === 'copy-pair') {
     await copyRemotePairCode();
   } else if (action === 'revoke-pairing') {
-    if (!window.confirm('确定作废这个配对码？作废后设备将无法再用它注册。')) return;
+    if (!await rmConfirm('确定作废这个配对码？作废后设备将无法再用它注册。')) return;
     const res = await request('api/admin/remote/pairings/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
     toast(res.ok ? '配对码已作废' : (res.data.error || '作废失败'));
     await loadRemote(false);
   } else if (action === 'delete-pairing') {
-    if (!window.confirm('确定彻底删除这条配对码记录？删除后无法恢复。')) return;
+    if (!await rmConfirm('确定彻底删除这条配对码记录？删除后无法恢复。')) return;
     const res = await request('api/admin/remote/pairings/' + encodeURIComponent(id), { method: 'DELETE' });
     toast(res.ok ? '配对码记录已删除' : (res.data.error || '删除失败'));
     await loadRemote(false);
   } else if (action === 'revoke-worker') {
-    if (!window.confirm('确定吊销这个训练节点？吊销后该节点的凭证立即失效，已派发但未开始的任务会退回队列。')) return;
+    if (!await rmConfirm('确定吊销这个训练节点？吊销后该节点的凭证立即失效，已派发但未开始的任务会退回队列。')) return;
     const res = await request('api/admin/remote/workers/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
     toast(res.ok ? '训练节点已吊销' : (res.data.error || '吊销失败'));
     await loadRemote(false);
   } else if (action === 'delete-worker') {
-    if (!window.confirm('确定彻底删除这个已吊销的训练节点？历史任务会保留，但不再关联该节点。')) return;
+    if (!await rmConfirm('确定彻底删除这个已吊销的训练节点？历史任务会保留，但不再关联该节点。')) return;
     const res = await request('api/admin/remote/workers/' + encodeURIComponent(id), { method: 'DELETE' });
     toast(res.ok ? '训练节点记录已删除' : (res.data.error || '删除失败'));
     await loadRemote(false);
   } else if (action === 'revoke-station') {
-    if (!window.confirm('确定吊销这个标注站？吊销后该标注站无法再连接或查询任务，排队中的任务会被取消。')) return;
+    if (!await rmConfirm('确定吊销这个标注站？吊销后该标注站无法再连接或查询任务，排队中的任务会被取消。')) return;
     const res = await request('api/admin/remote/stations/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
     toast(res.ok ? '标注站已吊销' : (res.data.error || '吊销失败'));
     await loadRemote(false);
   } else if (action === 'delete-station') {
-    if (!window.confirm('确定彻底删除这个已吊销的标注站？该站名下全部历史任务及事件记录也会一并删除，且无法恢复。')) return;
+    if (!await rmConfirm('确定彻底删除这个已吊销的标注站？该站名下全部历史任务及事件记录也会一并删除，且无法恢复。')) return;
     const res = await request('api/admin/remote/stations/' + encodeURIComponent(id), { method: 'DELETE' });
     toast(res.ok ? '标注站记录已删除' : (res.data.error || '删除失败'));
     if (res.ok) {
@@ -2732,7 +2783,7 @@ async function onRemoteClick(ev) {
     renderRemoteJobDetail();
     renderRemote();
   } else if (action === 'job-cancel') {
-    if (!window.confirm('确定取消这个训练任务？排队中的任务会立即取消，训练中的任务会在节点下次心跳后停止。')) return;
+    if (!await rmConfirm('确定取消这个训练任务？排队中的任务会立即取消，训练中的任务会在节点下次心跳后停止。')) return;
     const res = await request('api/admin/remote/jobs/' + encodeURIComponent(id) + '/cancel', { method: 'POST' });
     toast(res.ok ? '取消请求已发送' : (res.data.error || '取消失败'));
     await loadRemote(false);
