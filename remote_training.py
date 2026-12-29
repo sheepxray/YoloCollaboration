@@ -17,6 +17,7 @@ import hmac
 import io
 import json
 import math
+import random
 import re
 import secrets
 import sqlite3
@@ -1136,8 +1137,136 @@ def register_remote_routes(app, helpers: dict) -> None:
             "server_time": utc_now(),
         })
 
-    def validate_dataset_zip(path: Path) -> tuple[int, int]:
-        """校验标注站上传的数据集 zip；返回 (文件数, 原始大小)。"""
+    DATASET_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _normalize_annotation_zip(path: Path, val_ratio: float = 0.15) -> None:
+        """标注站导出包只有 images/labels/classes 时，就地补 data.yaml 并切分 train/val。
+
+        这样即使远端训练节点还是旧版 worker（只认 data.yaml），也能直接训练。
+        """
+        with zipfile.ZipFile(path) as zf:
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            names = {info.filename for info in infos}
+            if "data.yaml" in names:
+                return
+            image_names = sorted(
+                name for name in names
+                if name.startswith("images/") and PurePosixPath(name).suffix.lower() in DATASET_IMAGE_SUFFIXES
+            )
+            if not image_names:
+                raise RemoteError("数据集缺少 images/ 或 labels/ 目录")
+            flat_images = [name for name in image_names if name.count("/") == 1]
+            split_ok = (
+                any(name.startswith("images/train/") for name in image_names)
+                and any(name.startswith("images/val/") for name in image_names)
+            )
+            label_names = sorted(
+                name for name in names
+                if name.startswith("labels/") and name.lower().endswith(".txt")
+            )
+            classes = []
+            if "classes.json" in names:
+                try:
+                    payload = json.loads(zf.read("classes.json").decode("utf-8-sig"))
+                    raw = payload.get("classes") if isinstance(payload, dict) else payload
+                    if isinstance(raw, list):
+                        classes = [str(item).strip() for item in raw]
+                except Exception as exc:
+                    raise RemoteError(f"classes.json 解析失败：{str(exc)[:80]}")
+            if not classes and "classes.txt" in names:
+                try:
+                    text = zf.read("classes.txt").decode("utf-8-sig", errors="replace")
+                    classes = [line.strip() for line in text.splitlines() if line.strip()]
+                except Exception as exc:
+                    raise RemoteError(f"classes.txt 读取失败：{str(exc)[:80]}")
+            max_id = -1
+            for label_name in label_names:
+                try:
+                    text = zf.read(label_name).decode("utf-8-sig", errors="replace")
+                except Exception:
+                    continue
+                for line in text.splitlines():
+                    parts = line.split()
+                    if not parts:
+                        continue
+                    try:
+                        class_id = int(float(parts[0]))
+                    except ValueError:
+                        continue
+                    if class_id >= 0:
+                        max_id = max(max_id, class_id)
+            if classes:
+                classes = [name or f"class_{index}" for index, name in enumerate(classes)]
+                if max_id >= len(classes):
+                    raise RemoteError(f"标签类别 id {max_id} 超出 classes 定义（共 {len(classes)} 类）")
+            elif max_id >= 0:
+                classes = [f"class_{index}" for index in range(max_id + 1)]
+            else:
+                raise RemoteError("数据集标签为空，无法生成 data.yaml")
+
+            pairs: list[tuple[str, str, str]] = []
+            if not split_ok:
+                for image_name in flat_images:
+                    pure = PurePosixPath(image_name)
+                    label_name = "labels/" + pure.stem + ".txt"
+                    if label_name in names:
+                        pairs.append((image_name, label_name, pure.name))
+                if len(pairs) < 2:
+                    raise RemoteError("数据集至少需要 2 张带标签的图片，才能自动切分训练集/验证集")
+                random.Random(42).shuffle(pairs)
+                ratio = min(0.5, max(0.05, float(val_ratio or 0.15)))
+                n_val = max(1, int(round(len(pairs) * ratio)))
+                n_val = min(n_val, len(pairs) - 1)
+
+            yaml_lines = [
+                "path: .",
+                "train: images/train",
+                "val: images/val",
+                "names:",
+            ]
+            for index, name in enumerate(classes):
+                yaml_lines.append(f"  {index}: '" + str(name).replace("'", "''") + "'")
+            yaml_text = "\n".join(yaml_lines) + "\n"
+            tmp_path = path.with_name(path.name + ".normalize")
+            try:
+                with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as out:
+                    if split_ok:
+                        for info in infos:
+                            out.writestr(info.filename, zf.read(info))
+                        for extra in ("README.txt", "classes.json", "classes.txt"):
+                            if extra in names and extra not in {info.filename for info in infos}:
+                                out.writestr(extra, zf.read(extra))
+                    else:
+                        for split, items in (("val", pairs[:n_val]), ("train", pairs[n_val:])):
+                            for image_name, label_name, image_base in items:
+                                out.writestr(f"images/{split}/{image_base}", zf.read(image_name))
+                                out.writestr(f"labels/{split}/{PurePosixPath(label_name).name}", zf.read(label_name))
+                        for extra in ("README.txt", "classes.json", "classes.txt"):
+                            if extra in names:
+                                out.writestr(extra, zf.read(extra))
+                    out.writestr("data.yaml", yaml_text)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        tmp_path.replace(path)
+
+    def validate_dataset_zip(path: Path, val_ratio: float = 0.15) -> tuple[int, int]:
+        """校验标注站上传的数据集 zip；返回 (文件数, 规范化后的文件大小)。
+
+        兼容两类包：标准训练数据集（含 data.yaml）与 YoloTrain 导出的标注包
+        （images/ + labels/ + classes.json/classes.txt/README.txt，无 data.yaml）。
+        后者在服务端就地补 data.yaml 并切分 train/val，兼容旧版训练节点。
+        """
         try:
             size = path.stat().st_size
         except OSError:
@@ -1159,29 +1288,31 @@ def register_remote_routes(app, helpers: dict) -> None:
                     pure = PurePosixPath(name)
                     if pure.is_absolute() or ".." in pure.parts or (pure.parts and pure.parts[0].endswith(":")):
                         raise RemoteError("数据集压缩包包含非法路径")
-                    if pure.parts and pure.parts[0] not in {"data.yaml", "images", "labels", "classes.json", "classes.txt"}:
+                    # 允许 YoloTrain 标注站直接导出的标注包（images/ + labels/ +
+                    # classes.json/classes.txt/README.txt）。没有 data.yaml 时由训练
+                    # 节点在解压后自动切分训练集/验证集并生成 data.yaml。
+                    if pure.parts and pure.parts[0] not in {"data.yaml", "images", "labels", "classes.json", "classes.txt", "README.txt"}:
                         raise RemoteError("数据集压缩包包含不允许的条目：" + name[:80])
-                    if name == "data.yaml":
+                    if name == "data.yaml" and not info.is_dir():
                         has_yaml = True
                     total += max(0, int(info.file_size))
                     if total > REMOTE_MAX_DATASET_UNCOMPRESSED:
                         raise RemoteError("数据集解压后体积超过限制")
                     names.add(name)
-                if not has_yaml:
-                    raise RemoteError("数据集缺少 data.yaml")
                 if not any(n.startswith("images/") for n in names) or not any(n.startswith("labels/") for n in names):
                     raise RemoteError("数据集缺少 images/ 或 labels/ 目录")
                 # 校验压缩包可读（避免损坏包进入队列）
                 bad = zf.testzip()
                 if bad is not None:
                     raise RemoteError("数据集压缩包损坏：" + str(bad)[:80])
+            _normalize_annotation_zip(path, val_ratio=val_ratio)
         except RemoteError:
             raise
         except zipfile.BadZipFile:
             raise RemoteError("数据集不是有效的 ZIP 文件")
         except OSError:
             raise RemoteError("数据集校验失败")
-        return len(infos), size
+        return len(infos), path.stat().st_size
 
     @app.post("/api/remote/station/jobs")
     def api_remote_station_jobs():
@@ -1225,7 +1356,8 @@ def register_remote_routes(app, helpers: dict) -> None:
                         break
                     digest.update(chunk)
                     fh.write(chunk)
-            entries, size = validate_dataset_zip(part_path)
+            entries, size = validate_dataset_zip(part_path, val_ratio=params["val_ratio"])
+            digest_hex = _file_sha256(part_path)
             part_path.replace(final_path)
         except RemoteError as exc:
             try:
@@ -1248,7 +1380,7 @@ def register_remote_routes(app, helpers: dict) -> None:
                     "INSERT INTO remote_jobs(id,station_id,worker_id,status,params,dataset_name,dataset_size,dataset_sha256,"
                     "progress,epoch,epochs,message,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?)",
                     (job_id, station["id"], preferred_worker or None, "queued", json.dumps(params, ensure_ascii=False),
-                     dataset_name, size, digest.hexdigest(), params["epochs"], "等待训练节点领取", now, now),
+                     dataset_name, size, digest_hex, params["epochs"], "等待训练节点领取", now, now),
                 )
                 log_event(con, job_id, "created", "标注站已提交任务并上传数据集", {"entries": entries, "size": size})
         except Exception:
@@ -1456,9 +1588,9 @@ def register_remote_routes(app, helpers: dict) -> None:
                             break
                         digest.update(chunk)
                         fh.write(chunk)
-                entries, size = validate_dataset_zip(part_path)
+                entries, size = validate_dataset_zip(part_path, val_ratio=params["val_ratio"])
+                digest_hex = _file_sha256(part_path)
                 part_path.replace(final_path)
-                digest_hex = digest.hexdigest()
                 dataset_name = _clean_text(upload.filename, 128, job_id + ".zip")
                 remove_on_fail.append(final_path)
             except RemoteError as exc:

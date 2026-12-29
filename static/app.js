@@ -2557,7 +2557,7 @@ function syncRemoteJobForm() {
   if (hint) {
     hint.textContent = source === 'local'
       ? '本机数据集模式仅列出支持该能力的 YoloTrain 训练节点（需在 YoloTrain 网页端点“连接远程训练”）：节点会用其当前已标注图片按 val 比例即时切分后训练；无候选时请先让 YoloTrain 连接远程训练。'
-      : '上传含 data.yaml + images/ + labels/ 的数据集 ZIP；可选择指定节点，也可留空自动分配给任意在线训练节点。';
+      : '上传数据集 ZIP：支持 YoloTrain 直接导出的标注包（images/ + labels/ + classes.json/classes.txt，训练节点自动切分并生成 data.yaml），也支持含 data.yaml 的数据集包；可指定节点或留空自动分配。';
   }
 }
 
