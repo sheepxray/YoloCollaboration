@@ -282,6 +282,10 @@ def init_storage(app: Flask, admin_password: str | None = None) -> None:
                     con.execute(f'CREATE INDEX IF NOT EXISTS {row["name"]} ON images(owner_id, status)' if row["name"] == "idx_images_owner_status" else f'CREATE INDEX IF NOT EXISTS {row["name"]} ON images(status)')
         con.executescript(SCHEMA)
         con.executescript(REMOTE_SCHEMA)
+        # 旧库增量迁移：训练节点随心跳上报的最新资源快照（JSON）
+        worker_columns = {r["name"] for r in con.execute("PRAGMA table_info(remote_workers)")}
+        if "resources" not in worker_columns:
+            con.execute("ALTER TABLE remote_workers ADD COLUMN resources TEXT NOT NULL DEFAULT ''")
 
         if setting_get(con, "classes") is None:
             classes = ["red_piece", "white_piece"]

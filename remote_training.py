@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS remote_workers (
     version TEXT NOT NULL DEFAULT '',
     capabilities TEXT NOT NULL DEFAULT '{}',
     token_hash TEXT NOT NULL UNIQUE,
+    resources TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
     created_at TEXT NOT NULL,
     last_seen_at TEXT,
@@ -118,6 +120,7 @@ REMOTE_POLL_MAX_WAIT_SECONDS = 25
 REMOTE_DEFAULT_POLL_WAIT_SECONDS = 15
 REMOTE_HEARTBEAT_SECONDS = 5
 REMOTE_WORKER_OFFLINE_SECONDS = 25
+REMOTE_RESOURCE_STALE_SECONDS = 45
 REMOTE_PAIR_TTL_DEFAULT_MINUTES = 10
 REMOTE_PAIR_TTL_MAX_MINUTES = 60
 REMOTE_REGISTER_FAILURE_WINDOW = 60
@@ -226,6 +229,21 @@ def public_worker(row, now_dt: datetime | None = None) -> dict:
         caps = json.loads(row["capabilities"] or "{}")
     except Exception:
         caps = {}
+    resources = None
+    if "resources" in row.keys() and row["resources"]:
+        try:
+            resources = json.loads(row["resources"])
+        except Exception:
+            resources = None
+    if not isinstance(resources, dict):
+        resources = None
+    resources_stale = True
+    if resources is not None:
+        received = parse_utc(resources.get("received_at"))
+        if received is not None:
+            age = max(0.0, (now_dt - received).total_seconds())
+            resources["age_seconds"] = round(age, 1)
+            resources_stale = (not online) or age > REMOTE_RESOURCE_STALE_SECONDS
     return {
         "id": row["id"],
         "name": row["name"],
@@ -238,6 +256,78 @@ def public_worker(row, now_dt: datetime | None = None) -> dict:
         "last_seen_at": row["last_seen_at"],
         "last_connected_at": row["last_connected_at"],
         "revoked_at": row["revoked_at"],
+        "resources": resources,
+        "resources_stale": resources_stale,
+    }
+
+
+def _clamp_number(value, low: float, high: float):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return max(low, min(high, number))
+
+
+def normalize_resources(raw) -> dict | None:
+    """校验并裁剪训练节点心跳上报的资源快照，只保留有限数值与受控字段。"""
+    if not isinstance(raw, dict):
+        return None
+    cpu_raw = raw.get("cpu") if isinstance(raw.get("cpu"), dict) else {}
+    cpu_percent = _clamp_number(cpu_raw.get("percent"), 0.0, 100.0)
+    cores = _clamp_number(cpu_raw.get("cores"), 1.0, 4096.0)
+
+    mem_raw = raw.get("memory") if isinstance(raw.get("memory"), dict) else {}
+    mem_total = _clamp_number(mem_raw.get("total"), 0.0, 1e15)
+    mem_used = _clamp_number(mem_raw.get("used"), 0.0, 1e15)
+    if mem_total is not None and mem_used is not None:
+        mem_used = min(mem_used, mem_total)
+    mem_percent = _clamp_number(mem_raw.get("percent"), 0.0, 100.0)
+    if mem_percent is None and mem_total and mem_used is not None:
+        mem_percent = mem_used / mem_total * 100.0
+
+    gpu_raw = raw.get("gpu") if isinstance(raw.get("gpu"), dict) else {}
+    devices = []
+    raw_devices = gpu_raw.get("devices") if isinstance(gpu_raw.get("devices"), list) else []
+    for item in raw_devices[:16]:
+        if not isinstance(item, dict):
+            continue
+        total = _clamp_number(item.get("total"), 0.0, 1e15)
+        used = _clamp_number(item.get("used"), 0.0, 1e15)
+        if total is not None and used is not None:
+            used = min(used, total)
+        percent = _clamp_number(item.get("percent"), 0.0, 100.0)
+        if percent is None and total and used is not None:
+            percent = used / total * 100.0
+        index = _clamp_number(item.get("index"), 0.0, 64.0)
+        name = _clean_text(item.get("name"), 80)
+        utilization = _clamp_number(item.get("utilization"), 0.0, 100.0)
+        devices.append({
+            "index": int(index) if index is not None else len(devices),
+            "name": name,
+            "used": round(used) if used is not None else None,
+            "total": round(total) if total is not None else None,
+            "percent": round(percent, 1) if percent is not None else None,
+            "utilization": round(utilization, 1) if utilization is not None else None,
+        })
+    gpu = {"available": bool(devices), "devices": devices}
+    if not devices and gpu_raw.get("error"):
+        gpu["error"] = _clean_text(gpu_raw.get("error"), 120)
+    return {
+        "cpu": {
+            "percent": round(cpu_percent, 1) if cpu_percent is not None else None,
+            "cores": int(cores) if cores is not None else None,
+        },
+        "memory": {
+            "used": round(mem_used) if mem_used is not None else None,
+            "total": round(mem_total) if mem_total is not None else None,
+            "percent": round(mem_percent, 1) if mem_percent is not None else None,
+        },
+        "gpu": gpu,
     }
 
 
@@ -595,8 +685,17 @@ def register_remote_routes(app, helpers: dict) -> None:
         body = request.get_json(silent=True) or {}
         job_id = str(body.get("job_id") or "")
         cancel_requested = False
+        resources = normalize_resources(body.get("resources"))
+        resources_json = ""
+        if resources is not None:
+            resources["received_at"] = utc_now()
+            resources_json = json.dumps(resources, ensure_ascii=False)
+            if len(resources_json) > 8000:
+                resources_json = ""
         with immediate(con):
             touch_worker(con, worker["id"])
+            if resources_json:
+                con.execute("UPDATE remote_workers SET resources=? WHERE id=?", (resources_json, worker["id"]))
             if job_id and JOB_ID_RE.match(job_id):
                 job = con.execute(
                     "SELECT cancel_requested, status FROM remote_jobs WHERE id=? AND worker_id=?",

@@ -2262,6 +2262,88 @@ function renderRemote() {
       '</td>' +
       '</tr>';
   }).join('') : '<tr><td colspan="8" class="rm-empty">还没有远程训练任务</td></tr>';
+
+  renderRemoteMonitor(d);
+}
+
+function rmFormatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(0) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+  return n.toFixed(0) + ' B';
+}
+
+function rmPercentClass(percent) {
+  const n = Number(percent);
+  if (!Number.isFinite(n)) return 'idle';
+  if (n >= 85) return 'hot';
+  if (n >= 60) return 'warm';
+  return '';
+}
+
+function rmMetricHtml(label, percent, detail) {
+  const n = Number(percent);
+  const valid = Number.isFinite(n);
+  const width = valid ? Math.max(0, Math.min(100, n)) : 0;
+  const valueText = valid ? n.toFixed(1) + '%' : '—';
+  const barCls = rmPercentClass(valid ? n : NaN);
+  return '<div class="rm-metric">' +
+    '<div class="rm-metric-top"><span>' + esc(label) + '</span><strong>' + esc(valueText) + '</strong></div>' +
+    '<div class="rm-meter"><i class="' + barCls + '" style="width:' + width.toFixed(1) + '%"></i></div>' +
+    '<div class="rm-sub">' + esc(detail || '') + '</div>' +
+    '</div>';
+}
+
+function renderRemoteMonitor(d) {
+  const box = $('#rmMonitorBody');
+  if (!box) return;
+  const updatedEl = $('#rmMonitorUpdated');
+  const workers = (d && d.workers) || [];
+  const active = workers.filter(w => w.enabled && !w.revoked_at && w.online);
+  if (updatedEl) updatedEl.textContent = '';
+  if (!active.length) {
+    box.innerHTML = '<div class="rm-monitor-empty">' + (workers.length ? '当前没有在线的训练节点' : '还没有训练节点接入') + '</div>';
+    return;
+  }
+  box.innerHTML = active.map(w => {
+    const res = w.resources && typeof w.resources === 'object' ? w.resources : null;
+    const head = '<div class="rm-monitor-head"><div><strong>' + esc(w.name || w.id) + '</strong>' +
+      '<div class="rm-sub">' + esc(w.hostname || w.id || '') + '</div></div>' +
+      '<span class="rm-badge rm-done">在线</span></div>';
+    if (!res || w.resources_stale) {
+      const why = !res ? '尚未上报资源数据' : '采样已过期（最近 ' + remoteTime(res.received_at) + '）';
+      return '<div class="rm-monitor-item">' + head + '<div class="rm-monitor-note">' + esc(why) + '</div></div>';
+    }
+    const cpu = res.cpu || {};
+    const mem = res.memory || {};
+    const gpu = res.gpu || {};
+    const devices = Array.isArray(gpu.devices) ? gpu.devices : [];
+    const metrics = [
+      rmMetricHtml('CPU 占用', cpu.percent, cpu.cores ? cpu.cores + ' 核心' : '处理器占用'),
+      rmMetricHtml('内存占用', mem.percent, rmFormatBytes(mem.used) + ' / ' + rmFormatBytes(mem.total))
+    ];
+    if (devices.length) {
+      devices.forEach((dev, idx) => {
+        const idxLabel = dev.index !== undefined && dev.index !== null ? dev.index : idx;
+        let detail = rmFormatBytes(dev.used) + ' / ' + rmFormatBytes(dev.total) + (dev.name ? ' · ' + dev.name : '');
+        const util = Number(dev.utilization);
+        if (dev.utilization !== undefined && dev.utilization !== null && Number.isFinite(util)) {
+          detail += ' · 利用率 ' + util.toFixed(0) + '%';
+        }
+        metrics.push(rmMetricHtml('GPU ' + idxLabel + ' 显存占用', dev.percent, detail));
+      });
+    } else {
+      metrics.push('<div class="rm-metric"><div class="rm-metric-top"><span>GPU 显存占用</span><strong>—</strong></div>' +
+        '<div class="rm-monitor-note">' + esc(gpu.error ? 'GPU 信息不可用：' + gpu.error : '未检测到 CUDA GPU（nvidia-smi / torch.cuda 均不可用）') + '</div></div>');
+    }
+    return '<div class="rm-monitor-item">' + head +
+      '<div class="rm-monitor-metrics">' + metrics.join('') + '</div>' +
+      '<div class="rm-sub rm-monitor-foot">采样时间 ' + esc(remoteTime(res.received_at)) + '</div>' +
+      '</div>';
+  }).join('');
+  if (updatedEl) updatedEl.textContent = '最近刷新 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 function renderRemoteJobDetail() {
