@@ -7,6 +7,7 @@
 
 const $ = s => document.querySelector(s);
 const COLORS = ['#ff4d4f', '#1677ff', '#52c41a', '#fa8c16', '#eb2f96', '#13c2c2', '#722ed1', '#a0d911', '#fadb14', '#fa541c'];
+const REMOTE_POLL_MS = 5000;
 
 const S = {
   user: null,
@@ -64,7 +65,16 @@ const S = {
   releaseSubmitting: false,
   releaseRequestSeq: 0,
   releaseNoticeJob: '',
-  releaseDownloadStarted: ''
+  releaseDownloadStarted: '',
+  remote: null,
+  remoteSeq: 0,
+  remotePolling: false,
+  remotePairCode: '',
+  remoteJobId: '',
+  remoteJobDetail: null,
+  remoteJobSeq: 0,
+  remoteSubmitting: false,
+  remoteJobSubmitting: false
 };
 
 let IMG = new Image();
@@ -210,6 +220,14 @@ function resetSessionState() {
   S.monitorLastHistoryAt = 0;
   S.monitorRange = '24h';
   S.monitorPolling = false;
+  S.remote = null;
+  S.remoteSeq++;
+  S.remotePolling = false;
+  S.remotePairCode = '';
+  S.remoteJobId = '';
+  S.remoteJobDetail = null;
+  S.remoteJobSeq++;
+  S.remoteSubmitting = false;
   $('#trashPreviewModal').classList.add('hidden');
   document.body.classList.remove('modal-open');
   imgReady = false;
@@ -237,6 +255,7 @@ async function enterApp() {
   chip.className = 'role-chip' + (isAdmin ? ' admin' : '');
   $('#adminTab').classList.toggle('hidden', !isAdmin);
   $('#trashTab').classList.toggle('hidden', !isAdmin);
+  $('#remoteTab').classList.toggle('hidden', !isAdmin);
   $('#authView').classList.add('hidden');
   $('#appView').classList.remove('hidden');
   S.curId = null;
@@ -249,22 +268,26 @@ async function enterApp() {
 
 /* ---------- top navigation ---------- */
 async function showView(view) {
-  if ((view === 'admin' || view === 'trash') && (!S.user || S.user.role !== 'admin')) return;
-  S.view = ['admin', 'trash', 'monitor'].includes(view) ? view : 'workbench';
+  if ((view === 'admin' || view === 'trash' || view === 'remote') && (!S.user || S.user.role !== 'admin')) return;
+  S.view = ['admin', 'trash', 'monitor', 'remote'].includes(view) ? view : 'workbench';
   $('#workbenchView').classList.toggle('hidden', S.view !== 'workbench');
   $('#adminView').classList.toggle('hidden', S.view !== 'admin');
   $('#trashView').classList.toggle('hidden', S.view !== 'trash');
   $('#monitorView').classList.toggle('hidden', S.view !== 'monitor');
+  $('#remoteView').classList.toggle('hidden', S.view !== 'remote');
   $('#workbenchTab').classList.toggle('active', S.view === 'workbench');
   $('#adminTab').classList.toggle('active', S.view === 'admin');
   $('#trashTab').classList.toggle('active', S.view === 'trash');
   $('#monitorTab').classList.toggle('active', S.view === 'monitor');
+  $('#remoteTab').classList.toggle('active', S.view === 'remote');
   if (S.view === 'admin') {
     await Promise.all([loadAdmin(), loadReleaseState()]);
   } else if (S.view === 'trash') {
     await Promise.all([loadAdmin(), loadTrash()]);
   } else if (S.view === 'monitor') {
     await refreshMonitor(false);
+  } else if (S.view === 'remote') {
+    await loadRemote(false);
   } else {
     await loadAnnotationState({ selectFirst: !S.curId });
   }
@@ -1876,7 +1899,7 @@ function renderMonitorStatus() {
   if (!data) {
     hero.className = 'monitor-hero ' + (S.monitorStatusError ? 'offline' : 'waiting');
     title.textContent = S.monitorStatusError ? '暂时无法读取监控状态' : '正在读取探针状态…';
-    copy.textContent = S.monitorStatusError ? '监控接口暂时不可用，页面将自动重试。' : '请稍候，正在汇总两台主机的最近心跳。';
+    copy.textContent = S.monitorStatusError ? '监控接口暂时不可用，页面将自动重试。' : '请稍候，正在汇总各主机的最近心跳。';
     count.textContent = '—';
     cards.innerHTML = S.monitorStatusError ? '<div class="monitor-empty error">实时状态暂时不可用，将自动重试。</div>' : '';
     return;
@@ -1892,7 +1915,7 @@ function renderMonitorStatus() {
   count.textContent = online + ' / ' + total;
   if (state === 'online') {
     title.textContent = '全部主机在线';
-    copy.textContent = '所有已配置的探针均在正常上报，两台主机当前在线。';
+    copy.textContent = '所有已配置的探针均在正常上报，' + online + ' 台主机当前在线。';
   } else if (state === 'offline') {
     title.textContent = '主机离线';
     copy.textContent = '最近心跳已超过离线阈值，请检查主机电源、网络和探针服务。';
@@ -2002,7 +2025,8 @@ function renderMonitorHistory() {
   const rows = [];
   const overallState = S.monitorStatus ? S.monitorStatus.summary.state : 'waiting';
   const overallDot = overallState === 'online' ? 'online' : overallState === 'offline' ? 'offline' : 'waiting';
-  rows.push(renderMonitorRow('overall', '两台主机同时在线', '可用性统计口径：所有已配置主机均在线', overallDot, history.overall, history, true));
+  const totalProbes = S.monitorStatus && S.monitorStatus.summary ? S.monitorStatus.summary.total : (history.probes || []).length;
+  rows.push(renderMonitorRow('overall', totalProbes + ' 台主机同时在线', '可用性统计口径：所有已配置主机均在线', overallDot, history.overall, history, true));
   (history.probes || []).forEach(probe => {
     const state = statusById[probe.id] || probe.state || 'waiting';
     rows.push(renderMonitorRow(probe.id, probe.name, probe.location, state, probe, history, false));
@@ -2130,6 +2154,404 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden && S.user && S.curId && S.dirty && !S.savingPromise) performSave();
 });
 
+/* ---------- 远程训练（管理员） ---------- */
+const REMOTE_STATUS_LABELS = { queued: '排队中', dispatched: '已派发', running: '训练中', done: '已完成', error: '失败', cancelled: '已取消', lost: '失联' };
+const REMOTE_PAIRING_LABELS = { active: '待使用', used: '已使用', expired: '已过期', revoked: '已吊销' };
+const REMOTE_EVENT_LABELS = { created: '任务创建', dispatched: '已派发', progress: '训练进度', done: '训练完成', error: '训练失败', cancelled: '任务取消', cancel_requested: '请求取消', requeued: '退回队列' };
+const REMOTE_ACTIVE_JOB = ['queued', 'dispatched', 'running'];
+
+function remoteTime(v) {
+  if (!v) return '—';
+  return formatTime(v);
+}
+
+function remoteJobStatusBadge(status) {
+  const label = REMOTE_STATUS_LABELS[status] || status || '未知';
+  const cls = status === 'done' ? 'done' : status === 'error' || status === 'lost' ? 'failed' : status === 'cancelled' ? 'cancelled' : status === 'running' ? 'running' : status === 'dispatched' ? 'dispatched' : 'queued';
+  return '<span class="rm-badge rm-' + cls + '">' + esc(label) + '</span>';
+}
+
+function remoteProgressHtml(job) {
+  const percent = Math.max(0, Math.min(100, Number(job.progress) || 0));
+  return '<div class="rm-progress"><div class="rm-progress-track"><i style="width:' + percent.toFixed(1) + '%"></i></div><span>' + percent.toFixed(1) + '%</span></div>';
+}
+
+function renderRemote() {
+  const d = S.remote;
+  if (!d) return;
+  const st = d.stats || {};
+  $('#rmStatWorkers').textContent = String(st.workers_online || 0);
+  $('#rmStatWorkersSub').textContent = '共 ' + (st.workers_total || 0) + ' 个';
+  $('#rmStatStations').textContent = String(st.stations_online || 0);
+  $('#rmStatStationsSub').textContent = '共 ' + (st.stations_total || 0) + ' 个';
+  $('#rmStatQueued').textContent = String(st.jobs_queued || 0);
+  $('#rmStatRunning').textContent = String(st.jobs_running || 0);
+  $('#rmStatDone').textContent = String(st.jobs_done || 0);
+  $('#rmStatFailed').textContent = String((st.jobs_error || 0) + (st.jobs_cancelled || 0));
+  $('#rmStatFailedSub').textContent = '失败 ' + (st.jobs_error || 0) + ' · 取消 ' + (st.jobs_cancelled || 0);
+
+  // 配对码记录
+  const pairings = d.pairings || [];
+  $('#rmPairingsBody').innerHTML = pairings.length ? pairings.map(p => {
+    const canRevoke = p.status === 'active';
+    return '<tr>' +
+      '<td>' + esc(p.purpose_label || p.purpose) + '</td>' +
+      '<td>' + (p.label ? esc(p.label) : '<span class="rm-dim">未备注</span>') + '</td>' +
+      '<td><span class="rm-badge rm-pair-' + esc(p.status) + '">' + esc(REMOTE_PAIRING_LABELS[p.status] || p.status) + '</span></td>' +
+      '<td>' + esc(remoteTime(p.created_at)) + '</td>' +
+      '<td>' + esc(remoteTime(p.expires_at)) + '</td>' +
+      '<td>' + (p.used_by ? '<code>' + esc(p.used_by) + '</code>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '<td>' + (canRevoke ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-pairing" data-id="' + esc(String(p.id)) + '">作废</button>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="7" class="rm-empty">还没有生成过配对码</td></tr>';
+
+  // 训练节点
+  const workers = d.workers || [];
+  renderRemoteWorkerOptions();
+  $('#rmWorkersBody').innerHTML = workers.length ? workers.map(w => {
+    const caps = w.capabilities || {};
+    const capText = [];
+    if (caps.gpu) capText.push(esc(String(caps.gpu)));
+    if (caps.cuda !== undefined) capText.push(caps.cuda ? 'CUDA' : 'CPU');
+    if (caps.trainer) capText.push(esc(String(caps.trainer)));
+    if (caps.local_dataset === true) capText.push('本机标注数据集');
+    const active = w.enabled && !w.revoked_at;
+    const stateHtml = active
+      ? '<span class="rm-badge ' + (w.online ? 'rm-done' : 'rm-offline') + '">' + (w.online ? '在线' : '离线') + '</span>'
+      : '<span class="rm-badge rm-cancelled">已吊销</span>';
+    return '<tr>' +
+      '<td><strong>' + esc(w.name) + '</strong><div class="rm-sub">' + esc(w.id) + (w.hostname ? ' · ' + esc(w.hostname) : '') + (w.version ? ' · v' + esc(w.version) : '') + '</div></td>' +
+      '<td>' + stateHtml + '</td>' +
+      '<td>' + (capText.length ? capText.join(' / ') : '<span class="rm-dim">—</span>') + '</td>' +
+      '<td>' + esc(remoteTime(w.last_seen_at)) + '</td>' +
+      '<td>' + (active ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-worker" data-id="' + esc(w.id) + '">吊销</button>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="5" class="rm-empty">还没有训练节点接入</td></tr>';
+
+  // 标注站
+  const stations = d.stations || [];
+  $('#rmStationsBody').innerHTML = stations.length ? stations.map(s => {
+    const active = s.enabled && !s.revoked_at;
+    const stateHtml = active
+      ? '<span class="rm-badge ' + (s.online ? 'rm-done' : 'rm-offline') + '">' + (s.online ? '在线' : '离线') + '</span>'
+      : '<span class="rm-badge rm-cancelled">已吊销</span>';
+    return '<tr>' +
+      '<td><strong>' + esc(s.name) + '</strong><div class="rm-sub">' + esc(s.id) + (s.hostname ? ' · ' + esc(s.hostname) : '') + (s.version ? ' · v' + esc(s.version) : '') + '</div></td>' +
+      '<td>' + stateHtml + '</td>' +
+      '<td>' + esc(remoteTime(s.last_seen_at)) + '</td>' +
+      '<td>' + (active ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-station" data-id="' + esc(s.id) + '">吊销</button>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="4" class="rm-empty">还没有标注站接入</td></tr>';
+
+  // 训练任务
+  const jobs = d.jobs || [];
+  $('#rmJobsBody').innerHTML = jobs.length ? jobs.map(j => {
+    const epochs = j.epochs || (j.params && j.params.epochs) || 0;
+    const canCancel = REMOTE_ACTIVE_JOB.includes(j.status);
+    return '<tr' + (j.id === S.remoteJobId ? ' class="rm-row-active"' : '') + '>' +
+      '<td><code>' + esc(j.id) + '</code><div class="rm-sub">' + esc(j.dataset_name || '') + (j.dataset_size ? ' · ' + releaseSize(j.dataset_size) : '') + '</div></td>' +
+      '<td>' + esc(j.station_name || j.station_id || '—') + '</td>' +
+      '<td>' + esc(j.worker_name || (j.worker_id ? j.worker_id : '未分配')) + '</td>' +
+      '<td>' + remoteJobStatusBadge(j.status) + (j.cancel_requested && REMOTE_ACTIVE_JOB.includes(j.status) ? '<div class="rm-sub">取消请求中…</div>' : '') + '</td>' +
+      '<td>' + remoteProgressHtml(j) + '</td>' +
+      '<td>' + esc(String(j.epoch || 0)) + ' / ' + esc(String(epochs)) + '</td>' +
+      '<td>' + esc(remoteTime(j.created_at)) + '</td>' +
+      '<td class="rm-actions">' +
+        '<button class="btn ghost small" type="button" data-rm-action="job-detail" data-id="' + esc(j.id) + '">' + (j.id === S.remoteJobId ? '刷新详情' : '详情') + '</button>' +
+        (canCancel ? '<button class="btn ghost small danger-text" type="button" data-rm-action="job-cancel" data-id="' + esc(j.id) + '">取消任务</button>' : '') +
+      '</td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="8" class="rm-empty">还没有远程训练任务</td></tr>';
+}
+
+function renderRemoteJobDetail() {
+  const box = $('#rmJobDetail');
+  const detail = S.remoteJobDetail;
+  if (!detail || !detail.job) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  const job = detail.job;
+  const events = detail.events || [];
+  const epochs = job.epochs || (job.params && job.params.epochs) || 0;
+  const params = job.params || {};
+  const result = job.result || null;
+  const metrics = job.metrics || null;
+  let resultHtml = '';
+  if (result) {
+    const parts = [];
+    if (result.best_weights) parts.push(['最优权重', result.best_weights]);
+    if (result.last_weights) parts.push(['末轮权重', result.last_weights]);
+    if (result.weights) parts.push(['权重', result.weights]);
+    if (result.save_dir) parts.push(['保存目录', result.save_dir]);
+    if (result.run_name) parts.push(['运行名称', result.run_name]);
+    if (result.model) parts.push(['训练轮次 / 模型', result.model]);
+    resultHtml = '<div class="rm-detail-block"><h4>训练结果</h4><dl class="rm-dl">' +
+      parts.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(String(v)) + '</dd>').join('') +
+      '</dl></div>';
+  }
+  if (metrics) {
+    resultHtml += '<div class="rm-detail-block"><h4>最新指标</h4><pre class="rm-pre">' + esc(JSON.stringify(metrics, null, 2)) + '</pre></div>';
+  }
+  const eventsHtml = events.length ? events.slice().reverse().map(ev => {
+    return '<li><span class="rm-event-time">' + esc(remoteTime(ev.ts)) + '</span><span class="rm-event-kind">' + esc(REMOTE_EVENT_LABELS[ev.kind] || ev.kind) + '</span><span class="rm-event-msg">' + esc(ev.message || '') + '</span></li>';
+  }).join('') : '<li class="rm-dim">暂无事件</li>';
+  box.innerHTML =
+    '<div class="rm-detail-head">' +
+      '<div><span class="eyebrow">TASK DETAIL</span><h3><code>' + esc(job.id) + '</code> ' + remoteJobStatusBadge(job.status) + '</h3></div>' +
+      '<button class="btn ghost small" type="button" data-rm-action="job-close">收起详情</button>' +
+    '</div>' +
+    '<div class="rm-detail-progress">' + remoteProgressHtml(job) + '<span class="rm-detail-msg">' + esc(job.message || '') + '</span></div>' +
+    (job.error ? '<div class="rm-detail-error">' + esc(job.error) + '</div>' : '') +
+    '<dl class="rm-dl rm-dl-inline">' +
+      '<dt>标注站</dt><dd>' + esc(job.station_name || job.station_id || '—') + '</dd>' +
+      '<dt>训练节点</dt><dd>' + esc(job.worker_name || job.worker_id || '未分配') + '</dd>' +
+      '<dt>数据集</dt><dd>' + esc(job.dataset_name || '—') + (job.dataset_size ? '（' + esc(releaseSize(job.dataset_size)) + '）' : '') + '</dd>' +
+      '<dt>数据集来源</dt><dd>' + (params.dataset_source === 'local' ? '训练端本地已标注数据（YoloTrain 即时切分）' : '上传的数据集 ZIP') + '</dd>' +
+      '<dt>轮次</dt><dd>' + esc(String(job.epoch || 0)) + ' / ' + esc(String(epochs)) + '</dd>' +
+      '<dt>模型</dt><dd>' + esc(params.model || '—') + '</dd>' +
+      '<dt>设备 / 批大小 / 输入尺寸</dt><dd>' + esc(params.device || '—') + ' / ' + esc(String(params.batch !== undefined ? params.batch : '—')) + ' / ' + esc(String(params.imgsz !== undefined ? params.imgsz : '—')) + '</dd>' +
+      '<dt>验证集比例</dt><dd>' + esc(String(params.val_ratio !== undefined ? params.val_ratio : '—')) + '</dd>' +
+      '<dt>创建 / 开始 / 结束</dt><dd>' + esc(remoteTime(job.created_at)) + ' / ' + esc(remoteTime(job.started_at)) + ' / ' + esc(remoteTime(job.finished_at)) + '</dd>' +
+    '</dl>' +
+    resultHtml +
+    '<div class="rm-detail-block"><h4>进度事件</h4><ul class="rm-events">' + eventsHtml + '</ul></div>';
+  box.classList.remove('hidden');
+}
+
+async function loadRemoteJobDetail(jobId, silent) {
+  if (!jobId) return;
+  const seq = ++S.remoteJobSeq;
+  const res = await request('api/admin/remote/jobs/' + encodeURIComponent(jobId));
+  if (seq !== S.remoteJobSeq) return;
+  if (!res.ok) {
+    if (!silent) toast(res.data.error || '读取任务详情失败');
+    return;
+  }
+  S.remoteJobDetail = res.data;
+  renderRemoteJobDetail();
+}
+
+async function loadRemote(showToast = false) {
+  if (!S.user || S.user.role !== 'admin') return false;
+  const seq = ++S.remoteSeq;
+  const res = await request('api/admin/remote/overview');
+  if (seq !== S.remoteSeq || S.view !== 'remote') return false;
+  if (!res.ok) {
+    toast(res.data.error || '读取远程训练状态失败');
+    return false;
+  }
+  S.remote = res.data;
+  renderRemote();
+  syncRemoteJobForm();
+  if (S.remoteJobId) await loadRemoteJobDetail(S.remoteJobId, true);
+  if (showToast) toast('远程训练状态已刷新');
+  return true;
+}
+
+async function pollRemote() {
+  if (!S.user || S.user.role !== 'admin' || S.view !== 'remote' || document.hidden || S.remotePolling) return;
+  S.remotePolling = true;
+  try {
+    await loadRemote(false);
+  } finally {
+    S.remotePolling = false;
+  }
+}
+
+async function onRemotePairSubmit(ev) {
+  ev.preventDefault();
+  if (S.remoteSubmitting) return;
+  const btn = $('#rmPairCreateBtn');
+  const purpose = $('#rmPairPurpose').value;
+  const label = $('#rmPairLabel').value.trim();
+  const ttl = parseInt($('#rmPairTtl').value, 10);
+  if (!Number.isFinite(ttl) || ttl < 1 || ttl > 60) {
+    toast('有效期需为 1–60 分钟');
+    return;
+  }
+  S.remoteSubmitting = true;
+  btn.disabled = true;
+  btn.textContent = '生成中…';
+  try {
+    const res = await request('api/admin/remote/pairings', { method: 'POST', body: { purpose, label, ttl_minutes: ttl } });
+    if (!res.ok) {
+      toast(res.data.error || '生成配对码失败');
+      return;
+    }
+    S.remotePairCode = res.data.code || '';
+    $('#rmPairCode').textContent = S.remotePairCode;
+    const p = res.data.pairing || {};
+    $('#rmPairMeta').textContent = (p.purpose_label || '') + (p.label ? ' · ' + p.label : '') + ' · 有效期至 ' + remoteTime(p.expires_at);
+    $('#rmPairResult').classList.remove('hidden');
+    toast('配对码已生成，仅显示这一次，请立即复制');
+    await loadRemote(false);
+  } finally {
+    S.remoteSubmitting = false;
+    btn.disabled = false;
+    btn.textContent = '生成一次性配对码';
+  }
+}
+
+function syncRemoteJobForm() {
+  const source = $('#rmJobDatasetSource').value;
+  const wrap = $('#rmJobDatasetWrap');
+  const input = $('#rmJobDataset');
+  if (!wrap || !input) return;
+  wrap.hidden = source !== 'upload';
+  input.required = source === 'upload';
+  renderRemoteWorkerOptions();
+  const hint = $('#rmJobCreateHint');
+  if (hint) {
+    hint.textContent = source === 'local'
+      ? '本机数据集模式仅列出支持该能力的 YoloTrain 训练节点（需在 YoloTrain 网页端点“连接远程训练”）：节点会用其当前已标注图片按 val 比例即时切分后训练；无候选时请先让 YoloTrain 连接远程训练。'
+      : '上传含 data.yaml + images/ + labels/ 的数据集 ZIP；可选择指定节点，也可留空自动分配给任意在线训练节点。';
+  }
+}
+
+function renderRemoteWorkerOptions() {
+  const sel = $('#rmJobWorker');
+  if (!sel) return;
+  const sourceEl = $('#rmJobDatasetSource');
+  const source = sourceEl ? sourceEl.value : 'local';
+  const workers = (S.remote && S.remote.workers) || [];
+  const canLocal = w => w.capabilities && w.capabilities.local_dataset === true;
+  const cur = sel.value;
+  const candidates = workers
+    .filter(w => w.enabled && !w.revoked_at && (source !== 'local' || canLocal(w)))
+    .slice()
+    .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0));
+  const placeholder = source === 'local'
+    ? '请选择 YoloTrain 训练节点（支持本机标注数据）'
+    : '自动分配（上传数据集模式）';
+  sel.innerHTML = '<option value="">' + placeholder + '</option>' + candidates.map(w => {
+    const gpu = (w.capabilities && (w.capabilities.gpu || w.capabilities.gpu_name)) || '';
+    return '<option value="' + esc(w.id) + '">' + esc(w.name) + (gpu ? ' · ' + esc(gpu) : '') + (w.online ? ' · 在线' : ' · 离线') + (canLocal(w) ? ' · 支持本机数据集' : '') + '</option>';
+  }).join('');
+  if (cur && candidates.some(w => w.id === cur)) sel.value = cur;
+  else if (candidates.length) sel.value = candidates[0].id;
+  sel.disabled = source === 'local' && !candidates.length;
+}
+
+async function onRemoteJobSubmit(ev) {
+  ev.preventDefault();
+  if (S.remoteJobSubmitting) return;
+  const source = $('#rmJobDatasetSource').value;
+  const workerId = $('#rmJobWorker').value;
+  if (source === 'local' && !workerId) {
+    toast('使用训练端本地数据集时请先选择 YoloTrain 训练节点');
+    return;
+  }
+  const params = {
+    dataset_source: source,
+    epochs: parseInt($('#rmJobEpochs').value, 10),
+    imgsz: parseInt($('#rmJobImgsz').value, 10),
+    batch: parseInt($('#rmJobBatch').value, 10),
+    device: ($('#rmJobDevice').value || '0').trim(),
+    val_ratio: parseFloat($('#rmJobVal').value),
+    model: ($('#rmJobModel').value || 'yolo26n.pt').trim()
+  };
+  if (!Number.isFinite(params.epochs) || !Number.isFinite(params.imgsz) || !Number.isFinite(params.batch) || !Number.isFinite(params.val_ratio)) {
+    toast('请检查训练参数：epochs / imgsz / batch / val 比例需为数字');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('params', JSON.stringify(params));
+  if (workerId) fd.append('worker_id', workerId);
+  if (source === 'upload') {
+    const file = $('#rmJobDataset').files[0];
+    if (!file) { toast('请选择数据集 ZIP 文件'); return; }
+    fd.append('dataset', file);
+  }
+  const btn = $('#rmJobCreateBtn');
+  S.remoteJobSubmitting = true;
+  btn.disabled = true;
+  btn.textContent = source === 'upload' ? '上传并下发中…' : '下发中…';
+  try {
+    const res = await request('api/admin/remote/jobs', { method: 'POST', body: fd });
+    if (!res.ok) {
+      toast(res.data.error || '下发训练任务失败');
+      return;
+    }
+    const job = res.data.job || {};
+    toast('训练任务已下发：' + (job.id || ''), 4000);
+    $('#rmJobDataset').value = '';
+    S.remoteJobId = job.id || '';
+    if (S.remoteJobId) await loadRemoteJobDetail(S.remoteJobId, true);
+    await loadRemote(false);
+  } finally {
+    S.remoteJobSubmitting = false;
+    btn.disabled = false;
+    btn.textContent = '下发训练任务';
+  }
+}
+
+async function copyRemotePairCode() {
+  const code = S.remotePairCode;
+  if (!code) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(code);
+      toast('配对码已复制');
+      return;
+    }
+  } catch (err) { /* 回退到 execCommand */ }
+  const ta = document.createElement('textarea');
+  ta.value = code;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+  document.body.removeChild(ta);
+  toast(ok ? '配对码已复制' : '复制未成功，请手动选择配对码复制');
+}
+
+async function onRemoteClick(ev) {
+  const btn = ev.target.closest('[data-rm-action]');
+  if (!btn) return;
+  const action = btn.dataset.rmAction;
+  const id = btn.dataset.id || '';
+  if (action === 'copy-pair') {
+    await copyRemotePairCode();
+  } else if (action === 'revoke-pairing') {
+    if (!window.confirm('确定作废这个配对码？作废后设备将无法再用它注册。')) return;
+    const res = await request('api/admin/remote/pairings/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
+    toast(res.ok ? '配对码已作废' : (res.data.error || '作废失败'));
+    await loadRemote(false);
+  } else if (action === 'revoke-worker') {
+    if (!window.confirm('确定吊销这个训练节点？吊销后该节点的凭证立即失效，已派发但未开始的任务会退回队列。')) return;
+    const res = await request('api/admin/remote/workers/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
+    toast(res.ok ? '训练节点已吊销' : (res.data.error || '吊销失败'));
+    await loadRemote(false);
+  } else if (action === 'revoke-station') {
+    if (!window.confirm('确定吊销这个标注站？吊销后该标注站无法再连接或查询任务，排队中的任务会被取消。')) return;
+    const res = await request('api/admin/remote/stations/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
+    toast(res.ok ? '标注站已吊销' : (res.data.error || '吊销失败'));
+    await loadRemote(false);
+  } else if (action === 'job-detail') {
+    S.remoteJobId = id;
+    S.remoteJobDetail = null;
+    renderRemoteJobDetail();
+    await loadRemoteJobDetail(id, false);
+    renderRemote();
+  } else if (action === 'job-close') {
+    S.remoteJobId = '';
+    S.remoteJobDetail = null;
+    S.remoteJobSeq++;
+    renderRemoteJobDetail();
+    renderRemote();
+  } else if (action === 'job-cancel') {
+    if (!window.confirm('确定取消这个训练任务？排队中的任务会立即取消，训练中的任务会在节点下次心跳后停止。')) return;
+    const res = await request('api/admin/remote/jobs/' + encodeURIComponent(id) + '/cancel', { method: 'POST' });
+    toast(res.ok ? '取消请求已发送' : (res.data.error || '取消失败'));
+    await loadRemote(false);
+  }
+}
+
 function bindEvents() {
   $('#loginTab').addEventListener('click', () => setAuthMode('login'));
   $('#registerTab').addEventListener('click', () => setAuthMode('register'));
@@ -2139,6 +2561,12 @@ function bindEvents() {
   $('#adminTab').addEventListener('click', () => { if (S.view !== 'admin') showView('admin'); });
   $('#trashTab').addEventListener('click', () => { if (S.view !== 'trash') showView('trash'); });
   $('#monitorTab').addEventListener('click', () => { if (S.view !== 'monitor') showView('monitor'); });
+  $('#remoteTab').addEventListener('click', () => { if (S.view !== 'remote') showView('remote'); });
+  $('#rmRefreshBtn').addEventListener('click', () => loadRemote(true));
+  $('#rmPairForm').addEventListener('submit', onRemotePairSubmit);
+  $('#rmJobForm').addEventListener('submit', onRemoteJobSubmit);
+  $('#rmJobDatasetSource').addEventListener('change', syncRemoteJobForm);
+  $('#remoteView').addEventListener('click', onRemoteClick);
   $('#monitorRefreshBtn').addEventListener('click', () => refreshMonitor(true));
   document.querySelectorAll('.monitor-range-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -2243,6 +2671,7 @@ async function boot() {
   setInterval(pollSummary, 4000);
   setInterval(pollMonitor, 5000);
   setInterval(pollRelease, 2000);
+  setInterval(pollRemote, REMOTE_POLL_MS);
   const res = await request('api/me');
   if (res.ok && res.data.authenticated) {
     S.user = res.data.user;

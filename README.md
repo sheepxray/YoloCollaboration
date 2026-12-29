@@ -19,6 +19,7 @@
 - **大列表体验**：管理台「全部照片」由服务端分页和状态筛选，默认每页 50 条，可切换每页数量；统计数字不受当前页影响。
 - **大批量上传**：浏览器按文件数和字节数自动分批上传，后台逐张校验图片内容与大小。
 - **服务监控**：可选的站内监控页和 Cloudflare Workers + D1 独立可用性监控。
+- **远程训练（服务端）**：管理端独立「远程训练」页生成一次性配对码；YoloTrain（GPU 训练端）与通用远程训练节点服务均以出站长轮询连接注册接入；管理端直接下发任务（读取 YoloTrain 本机标注数据集或上传数据集 ZIP），训练端回传进度/指标/结果，支持任务取消与令牌吊销。详见 [`remote_training/README.md`](../remote_training/README.md)。
 - **部署适配**：可直接本机运行，也可通过 Windows 服务适配器、现有 HTTPS 反向代理或受限 SSH 隧道发布。
 
 ## 目录
@@ -40,6 +41,7 @@ YoloCollaboration/
 ├─ service_wsgi_entry.py        Windows 打包服务适配参考（可选）
 ├─ release_pipeline.py          打包队列、磁盘快照、发布主机传输与任务状态
 ├─ release_receiver.py          校验与幂等 GitHub Release 发布器（直传与 frp 回退共用）
+│  ├─ remote_training.py       远程训练服务端：配对码、令牌、训练节点注册、任务下发/数据集上传与进度回传
 ├─ cloudflare_monitor/          Worker + D1 + 静态监控页 + 上报探针/中继
 └─ aliyun_tunnel/               Windows 计划任务与反向 SSH 隧道示例
 ```

@@ -36,6 +36,11 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from release_pipeline import ReleaseManager, public_release_config, read_json
+from remote_training import (
+    REMOTE_MACHINE_ENDPOINTS,
+    REMOTE_SCHEMA,
+    register_remote_routes,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -276,6 +281,7 @@ def init_storage(app: Flask, admin_password: str | None = None) -> None:
                 for row in con.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='images_trash_migration' AND sql IS NOT NULL"):
                     con.execute(f'CREATE INDEX IF NOT EXISTS {row["name"]} ON images(owner_id, status)' if row["name"] == "idx_images_owner_status" else f'CREATE INDEX IF NOT EXISTS {row["name"]} ON images(status)')
         con.executescript(SCHEMA)
+        con.executescript(REMOTE_SCHEMA)
 
         if setting_get(con, "classes") is None:
             classes = ["red_piece", "white_piece"]
@@ -381,6 +387,7 @@ def create_app(
         DATA_DIR=str(data),
         UPLOADS_DIR=str(data / "uploads"),
         LABELS_DIR=str(data / "labels"),
+        REMOTE_DIR=str(data / "remote"),
         DB_PATH=str(data / "yolo.db"),
         MAX_CONTENT_LENGTH=max_upload_mb * 1024 * 1024,
         # Werkzeug's default multipart-part cap is 1,000 and counts file parts.
@@ -439,6 +446,9 @@ def create_app(
     init_storage(app, admin_password)
     register_routes(app)
     app.extensions["release_manager"] = ReleaseManager(release, UPLOAD_LOCK)
+    app.extensions["remote_condition"] = threading.Condition()
+    app.extensions["remote_register_lock"] = threading.Lock()
+    app.extensions["remote_register_failures"] = []
     return app
 
 
@@ -796,7 +806,7 @@ def register_routes(app: Flask) -> None:
         if (
             request.method in {"POST", "PUT", "PATCH", "DELETE"}
             and request.path.startswith("/api/")
-            and request.endpoint not in {"api_login", "api_register", "api_monitor_heartbeat"}
+            and request.endpoint not in ({"api_login", "api_register", "api_monitor_heartbeat"} | REMOTE_MACHINE_ENDPOINTS)
         ):
             if g.user is None:
                 return jsonify({"error": "请先登录"}), 401
@@ -1532,6 +1542,15 @@ def register_routes(app: Flask) -> None:
         )
         response.headers["Cache-Control"] = "private, no-store"
         return response
+
+    # ---------------- 远程训练（安全配对 / 节点长轮询 / 任务下发与进度回传） ----------------
+    register_remote_routes(app, {
+        "get_db": get_db,
+        "immediate": immediate,
+        "utc_now": utc_now,
+        "login_required": login_required,
+        "admin_required": admin_required,
+    })
 
 
 app = create_app()

@@ -49,6 +49,7 @@
         <button id="adminTab" class="nav-btn hidden" type="button">管理后台</button>
         <button id="trashTab" class="nav-btn hidden" type="button">回收池<span id="trashNavCount" class="nav-count">0</span></button>
         <button id="monitorTab" class="nav-btn" type="button">服务监控</button>
+        <button id="remoteTab" class="nav-btn hidden" type="button">远程训练</button>
       </nav>
       <div class="userbox">
         <span id="userName" class="user-name"></span>
@@ -332,7 +333,7 @@
         <div>
           <span class="eyebrow">SERVICE HEALTH</span>
           <h1>服务监控</h1>
-          <p class="muted">以阿里云和局域网两台主机的探针心跳为准，查看实时在线状态与历史可用性。</p>
+          <p class="muted">以阿里云、局域网标注主机和 FRP 发布主机的探针心跳为准，查看实时在线状态与历史可用性。</p>
         </div>
         <div class="admin-head-actions monitor-head-actions">
           <span id="monitorLiveBadge" class="monitor-live"><i></i>实时更新 · 每 5 秒</span>
@@ -344,7 +345,7 @@
         <div>
           <span class="eyebrow">OVERALL STATUS</span>
           <h2 id="monitorHeroTitle">正在读取探针状态…</h2>
-          <p id="monitorHeroCopy" class="muted">请稍候，正在汇总两台主机的最近心跳。</p>
+          <p id="monitorHeroCopy" class="muted">请稍候，正在汇总各主机的最近心跳。</p>
         </div>
         <div class="monitor-hero-count">
           <strong id="monitorOnlineCount">—</strong>
@@ -358,7 +359,7 @@
         <div class="monitor-history-head">
           <div>
             <h2>过去一段时间的可用性</h2>
-            <p class="muted small">每段颜色代表该时间窗口内的在线覆盖率；只有两台主机同时在线才计入整体可用。</p>
+            <p class="muted small">每段颜色代表该时间窗口内的在线覆盖率；只有全部已配置主机同时在线才计入整体可用。</p>
           </div>
           <div id="monitorRanges" class="monitor-ranges" role="group" aria-label="历史时间范围">
             <button class="monitor-range-btn" type="button" data-monitor-range="1h">近 1 小时</button>
@@ -378,6 +379,165 @@
           <span><i class="unknown"></i>尚未监测</span>
         </div>
         <p id="monitorNote" class="monitor-note"></p>
+      </section>
+    </main>
+
+    <!-- 远程训练（管理员） -->
+    <main id="remoteView" class="admin remote-page hidden">
+      <div class="admin-head">
+        <div>
+          <span class="eyebrow">REMOTE TRAINING</span>
+          <h1>远程训练</h1>
+          <p class="muted">YoloTrain 训练端只发起出站连接接入本服务：在本页生成一次性配对码完成安全配对，直接下发训练任务并实时查看进度回传。</p>
+        </div>
+        <div class="admin-head-actions">
+          <span id="rmLiveBadge" class="monitor-live"><i></i>自动刷新 · 每 3 秒</span>
+          <button id="rmRefreshBtn" class="btn ghost" type="button">立即刷新</button>
+        </div>
+      </div>
+
+      <section class="rm-stats" aria-label="远程训练概览">
+        <div class="rm-stat"><span>在线训练节点</span><strong id="rmStatWorkers">0</strong><small id="rmStatWorkersSub">共 0 个</small></div>
+        <div class="rm-stat"><span>在线标注站</span><strong id="rmStatStations">0</strong><small id="rmStatStationsSub">共 0 个</small></div>
+        <div class="rm-stat"><span>排队中任务</span><strong id="rmStatQueued">0</strong><small>等待节点领取</small></div>
+        <div class="rm-stat"><span>进行中任务</span><strong id="rmStatRunning">0</strong><small>已派发 / 训练中</small></div>
+        <div class="rm-stat"><span>已完成</span><strong id="rmStatDone">0</strong><small>训练成功结束</small></div>
+        <div class="rm-stat warn"><span>异常 / 取消</span><strong id="rmStatFailed">0</strong><small id="rmStatFailedSub">失败 0 · 取消 0</small></div>
+      </section>
+
+      <section class="card rm-card">
+        <div class="rm-card-head">
+          <div>
+            <h2>下发训练任务</h2>
+            <p class="muted small">选择已连接的训练节点并设置参数；可由本页上传数据集 ZIP，或让 YoloTrain 训练端直接使用其本机「已标注」数据集训。</p>
+          </div>
+        </div>
+        <form id="rmJobForm" class="rm-job-form" autocomplete="off">
+          <div class="rm-job-grid">
+            <label>
+              <span>训练节点</span>
+              <select id="rmJobWorker"></select>
+            </label>
+            <label>
+              <span>数据集来源</span>
+              <select id="rmJobDatasetSource">
+                <option value="local">使用训练端本地已标注数据（YoloTrain）</option>
+                <option value="upload">上传数据集 ZIP（data.yaml + images/ + labels/）</option>
+              </select>
+            </label>
+            <label id="rmJobDatasetWrap" hidden>
+              <span>数据集 ZIP</span>
+              <input id="rmJobDataset" type="file" accept=".zip,application/zip">
+            </label>
+            <label><span>epochs</span><input id="rmJobEpochs" type="number" value="100" min="1" max="5000"></label>
+            <label><span>imgsz</span><input id="rmJobImgsz" type="number" value="640" step="32" min="160" max="1536"></label>
+            <label><span>batch</span><input id="rmJobBatch" type="number" value="16" min="1" max="256"></label>
+            <label><span>device</span><input id="rmJobDevice" type="text" value="0" title="GPU 编号（如 0、0,1）或 cpu"></label>
+            <label><span>val 比例</span><input id="rmJobVal" type="number" value="0.15" step="0.05" min="0.05" max="0.5"></label>
+            <label><span>模型</span><input id="rmJobModel" type="text" value="yolo26n.pt" title="训练节点上的预训练权重，如 yolo26n.pt / yolo11n.pt"></label>
+          </div>
+          <div class="rm-job-actions">
+            <button id="rmJobCreateBtn" class="btn primary" type="submit">下发训练任务</button>
+            <span id="rmJobCreateHint" class="muted small">请选择在线的 YoloTrain 训练节点；本机数据集模式会用该节点当前已标注图片按 val 比例即时切分。</span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card rm-card">
+        <div class="rm-card-head">
+          <div>
+            <h2>安全配对</h2>
+            <p class="muted small">配对码一次性使用、限时有效，数据库只保存摘要；设备注册后换取独立 Bearer 凭证，可随时在此吊销。</p>
+          </div>
+        </div>
+        <form id="rmPairForm" class="rm-pair-form" autocomplete="off">
+          <label>
+            <span>配对对象</span>
+            <select id="rmPairPurpose">
+              <option value="worker">训练节点（YoloTrain GPU 训练端 / remote_training 服务）</option>
+              <option value="station">标注站（可选：第三方标注端）</option>
+            </select>
+          </label>
+          <label>
+            <span>备注名称</span>
+            <input id="rmPairLabel" type="text" maxlength="64" placeholder="例如：4090 训练机 / 设计室标注站">
+          </label>
+          <label class="rm-pair-ttl">
+            <span>有效期（分钟）</span>
+            <input id="rmPairTtl" type="number" min="1" max="60" step="1" value="10">
+          </label>
+          <button id="rmPairCreateBtn" class="btn primary" type="submit">生成一次性配对码</button>
+        </form>
+        <div id="rmPairResult" class="rm-pair-result hidden" aria-live="polite">
+          <div>
+            <span class="rm-pair-result-label">一次性配对码（仅显示这一次）</span>
+            <strong id="rmPairCode" class="rm-pair-code"></strong>
+            <span id="rmPairMeta" class="muted small"></span>
+          </div>
+          <button id="rmCopyPairBtn" class="btn ghost" type="button" data-rm-action="copy-pair">复制配对码</button>
+        </div>
+        <div class="rm-table-wrap">
+          <table class="rm-table">
+            <thead><tr><th>配对对象</th><th>备注</th><th>状态</th><th>创建时间</th><th>过期时间</th><th>使用设备</th><th>操作</th></tr></thead>
+            <tbody id="rmPairingsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="rm-two-col">
+        <section class="card rm-card">
+          <div class="rm-card-head">
+            <div>
+              <h2>远程训练节点</h2>
+              <p class="muted small">YoloTrain 网页「连接远程训练」后即作为训练节点出现在这里，通过出站长轮询领取任务；超过 25 秒没有心跳视为离线。</p>
+            </div>
+          </div>
+          <div class="rm-table-wrap">
+            <table class="rm-table">
+              <thead><tr><th>节点</th><th>状态</th><th>设备能力</th><th>最近心跳</th><th>操作</th></tr></thead>
+              <tbody id="rmWorkersBody"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="card rm-card">
+          <div class="rm-card-head">
+            <div>
+              <h2>接入的标注站（可选）</h2>
+              <p class="muted small">第三方标注端可用“标注站”配对码接入并提交任务；YoloTrain 本机请使用上方的“训练节点”配对码。</p>
+            </div>
+          </div>
+          <div class="rm-table-wrap">
+            <table class="rm-table">
+              <thead><tr><th>标注站</th><th>状态</th><th>最近活动</th><th>操作</th></tr></thead>
+              <tbody id="rmStationsBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <section class="card rm-card">
+        <div class="rm-card-head">
+          <div>
+            <h2>训练任务</h2>
+            <p class="muted small">展示本页或标注站下发的全部远程训练任务；点击“详情”查看进度事件、指标与训练结果。</p>
+          </div>
+        </div>
+        <div id="rmJobDetail" class="rm-job-detail hidden" aria-live="polite"></div>
+        <div class="rm-table-wrap">
+          <table class="rm-table">
+            <thead><tr><th>任务</th><th>来源</th><th>训练节点</th><th>状态</th><th>进度</th><th>轮次</th><th>创建时间</th><th>操作</th></tr></thead>
+            <tbody id="rmJobsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card rm-card rm-howto">
+        <h2>接入方式</h2>
+        <ol class="rm-steps">
+          <li>打开 YoloTrain 本地标注训练站，点击页面上的“连接远程训练”，服务器地址填本服务的 Collaboration 入口，配对码填上方生成的“训练节点”一次性配对码；连接后节点出现在本页。</li>
+          <li>在本页“下发训练任务”选择该节点与训练参数，数据集来源可选“使用训练端本地已标注数据”，或从 YoloTrain 弹窗“导出训练数据集 ZIP”后在此上传。</li>
+          <li>点击“下发训练任务”，YoloTrain 通过出站长轮询领取并在 GPU 上训练，本页实时显示进度、指标与结果。</li>
+        </ol>
       </section>
     </main>
   </div>
