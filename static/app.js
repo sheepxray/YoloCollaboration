@@ -2194,6 +2194,9 @@ function renderRemote() {
   const pairings = d.pairings || [];
   $('#rmPairingsBody').innerHTML = pairings.length ? pairings.map(p => {
     const canRevoke = p.status === 'active';
+    const ops = [];
+    if (canRevoke) ops.push('<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-pairing" data-id="' + esc(String(p.id)) + '">作废</button>');
+    else ops.push('<button class="btn ghost small danger-text" type="button" data-rm-action="delete-pairing" data-id="' + esc(String(p.id)) + '">删除</button>');
     return '<tr>' +
       '<td>' + esc(p.purpose_label || p.purpose) + '</td>' +
       '<td>' + (p.label ? esc(p.label) : '<span class="rm-dim">未备注</span>') + '</td>' +
@@ -2201,7 +2204,7 @@ function renderRemote() {
       '<td>' + esc(remoteTime(p.created_at)) + '</td>' +
       '<td>' + esc(remoteTime(p.expires_at)) + '</td>' +
       '<td>' + (p.used_by ? '<code>' + esc(p.used_by) + '</code>' : '<span class="rm-dim">—</span>') + '</td>' +
-      '<td>' + (canRevoke ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-pairing" data-id="' + esc(String(p.id)) + '">作废</button>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '<td>' + ops.join(' ') + '</td>' +
       '</tr>';
   }).join('') : '<tr><td colspan="7" class="rm-empty">还没有生成过配对码</td></tr>';
 
@@ -2224,7 +2227,7 @@ function renderRemote() {
       '<td>' + stateHtml + '</td>' +
       '<td>' + (capText.length ? capText.join(' / ') : '<span class="rm-dim">—</span>') + '</td>' +
       '<td>' + esc(remoteTime(w.last_seen_at)) + '</td>' +
-      '<td>' + (active ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-worker" data-id="' + esc(w.id) + '">吊销</button>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '<td>' + (active ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-worker" data-id="' + esc(w.id) + '">吊销</button>' : '<button class="btn ghost small danger-text" type="button" data-rm-action="delete-worker" data-id="' + esc(w.id) + '">删除</button>') + '</td>' +
       '</tr>';
   }).join('') : '<tr><td colspan="5" class="rm-empty">还没有训练节点接入</td></tr>';
 
@@ -2239,7 +2242,7 @@ function renderRemote() {
       '<td><strong>' + esc(s.name) + '</strong><div class="rm-sub">' + esc(s.id) + (s.hostname ? ' · ' + esc(s.hostname) : '') + (s.version ? ' · v' + esc(s.version) : '') + '</div></td>' +
       '<td>' + stateHtml + '</td>' +
       '<td>' + esc(remoteTime(s.last_seen_at)) + '</td>' +
-      '<td>' + (active ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-station" data-id="' + esc(s.id) + '">吊销</button>' : '<span class="rm-dim">—</span>') + '</td>' +
+      '<td>' + (active ? '<button class="btn ghost small danger-text" type="button" data-rm-action="revoke-station" data-id="' + esc(s.id) + '">吊销</button>' : '<button class="btn ghost small danger-text" type="button" data-rm-action="delete-station" data-id="' + esc(s.id) + '">删除</button>') + '</td>' +
       '</tr>';
   }).join('') : '<tr><td colspan="4" class="rm-empty">还没有标注站接入</td></tr>';
 
@@ -2604,15 +2607,35 @@ async function onRemoteClick(ev) {
     const res = await request('api/admin/remote/pairings/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
     toast(res.ok ? '配对码已作废' : (res.data.error || '作废失败'));
     await loadRemote(false);
+  } else if (action === 'delete-pairing') {
+    if (!window.confirm('确定彻底删除这条配对码记录？删除后无法恢复。')) return;
+    const res = await request('api/admin/remote/pairings/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast(res.ok ? '配对码记录已删除' : (res.data.error || '删除失败'));
+    await loadRemote(false);
   } else if (action === 'revoke-worker') {
     if (!window.confirm('确定吊销这个训练节点？吊销后该节点的凭证立即失效，已派发但未开始的任务会退回队列。')) return;
     const res = await request('api/admin/remote/workers/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
     toast(res.ok ? '训练节点已吊销' : (res.data.error || '吊销失败'));
     await loadRemote(false);
+  } else if (action === 'delete-worker') {
+    if (!window.confirm('确定彻底删除这个已吊销的训练节点？历史任务会保留，但不再关联该节点。')) return;
+    const res = await request('api/admin/remote/workers/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast(res.ok ? '训练节点记录已删除' : (res.data.error || '删除失败'));
+    await loadRemote(false);
   } else if (action === 'revoke-station') {
     if (!window.confirm('确定吊销这个标注站？吊销后该标注站无法再连接或查询任务，排队中的任务会被取消。')) return;
     const res = await request('api/admin/remote/stations/' + encodeURIComponent(id) + '/revoke', { method: 'POST' });
     toast(res.ok ? '标注站已吊销' : (res.data.error || '吊销失败'));
+    await loadRemote(false);
+  } else if (action === 'delete-station') {
+    if (!window.confirm('确定彻底删除这个已吊销的标注站？该站名下全部历史任务及事件记录也会一并删除，且无法恢复。')) return;
+    const res = await request('api/admin/remote/stations/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast(res.ok ? '标注站记录已删除' : (res.data.error || '删除失败'));
+    if (res.ok) {
+      S.remoteJobId = '';
+      S.remoteJobDetail = null;
+      renderRemoteJobDetail();
+    }
     await loadRemote(false);
   } else if (action === 'job-detail') {
     S.remoteJobId = id;

@@ -1375,6 +1375,21 @@ def register_remote_routes(app, helpers: dict) -> None:
             con.execute("UPDATE remote_pairings SET revoked_at=COALESCE(revoked_at, ?) WHERE id=?", (utc_now(), pairing_id))
         return jsonify({"ok": True})
 
+    @app.delete("/api/admin/remote/pairings/<int:pairing_id>")
+    @admin_required
+    def api_admin_remote_pairing_delete(pairing_id: int):
+        """手动删除一条已失效（已使用/已过期/已吊销）的配对码记录。"""
+        con = get_db()
+        now = utc_now()
+        with immediate(con):
+            row = con.execute("SELECT * FROM remote_pairings WHERE id=?", (pairing_id,)).fetchone()
+            if row is None:
+                return jsonify({"error": "配对码不存在"}), 404
+            if public_pairing(row)["status"] == "active":
+                return jsonify({"error": "配对码仍可使用，请先作废再删除"}), 409
+            con.execute("DELETE FROM remote_pairings WHERE id=?", (pairing_id,))
+        return jsonify({"ok": True})
+
     @app.get("/api/admin/remote/jobs/<job_id>")
     @admin_required
     def api_admin_remote_job_detail(job_id: str):
@@ -1439,6 +1454,28 @@ def register_remote_routes(app, helpers: dict) -> None:
             notify_workers()
         return jsonify({"ok": True})
 
+    @app.delete("/api/admin/remote/workers/<worker_id>")
+    @admin_required
+    def api_admin_remote_worker_delete(worker_id: str):
+        """手动删除已吊销的训练节点记录；历史任务保留但解除节点关联。"""
+        con = get_db()
+        with immediate(con):
+            row = con.execute("SELECT * FROM remote_workers WHERE id=?", (worker_id,)).fetchone()
+            if row is None:
+                return jsonify({"error": "训练节点不存在"}), 404
+            if row["enabled"] or not row["revoked_at"]:
+                return jsonify({"error": "请先吊销训练节点再删除"}), 409
+            active = con.execute(
+                "SELECT COUNT(*) FROM remote_jobs WHERE worker_id=? AND status IN ('queued','dispatched','running')",
+                (worker_id,),
+            ).fetchone()[0]
+            if active:
+                return jsonify({"error": "该训练节点仍有进行中的任务，请先取消或等待任务结束"}), 409
+            cur = con.execute("UPDATE remote_jobs SET worker_id=NULL WHERE worker_id=?", (worker_id,))
+            detached_jobs = cur.rowcount
+            con.execute("DELETE FROM remote_workers WHERE id=?", (worker_id,))
+        return jsonify({"ok": True, "detached_jobs": detached_jobs})
+
     @app.post("/api/admin/remote/stations/<station_id>/revoke")
     @admin_required
     def api_admin_remote_station_revoke(station_id: str):
@@ -1463,3 +1500,27 @@ def register_remote_routes(app, helpers: dict) -> None:
                 log_event(con, job["id"], "cancelled", "标注站已被管理员吊销，排队任务取消")
                 remove_dataset(job["id"])
         return jsonify({"ok": True})
+
+    @app.delete("/api/admin/remote/stations/<station_id>")
+    @admin_required
+    def api_admin_remote_station_delete(station_id: str):
+        """手动删除已吊销的标注站；其名下任务与事件随外键级联删除，数据集文件同步清理。"""
+        con = get_db()
+        with immediate(con):
+            row = con.execute("SELECT * FROM remote_stations WHERE id=?", (station_id,)).fetchone()
+            if row is None:
+                return jsonify({"error": "标注站不存在"}), 404
+            if row["enabled"] or not row["revoked_at"]:
+                return jsonify({"error": "请先吊销标注站再删除"}), 409
+            active = con.execute(
+                "SELECT COUNT(*) FROM remote_jobs WHERE station_id=? AND status IN ('queued','dispatched','running')",
+                (station_id,),
+            ).fetchone()[0]
+            if active:
+                return jsonify({"error": "该标注站仍有进行中的任务，请先取消或等待任务结束"}), 409
+            job_rows = con.execute("SELECT id FROM remote_jobs WHERE station_id=?", (station_id,)).fetchall()
+            deleted_jobs = len(job_rows)
+            con.execute("DELETE FROM remote_stations WHERE id=?", (station_id,))
+        for job in job_rows:
+            remove_dataset(job["id"])
+        return jsonify({"ok": True, "deleted_jobs": deleted_jobs})
